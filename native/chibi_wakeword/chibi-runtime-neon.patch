@@ -1,0 +1,2398 @@
+diff --git a/crates/asr/src/model.rs b/crates/asr/src/model.rs
+index d1969c9..db6fd50 100644
+--- a/crates/asr/src/model.rs
++++ b/crates/asr/src/model.rs
+@@ -4,7 +4,8 @@ use std::collections::HashMap;
+ 
+ use chibi_core::gguf::{Gguf, Tensor, shape_text};
+ use chibi_core::linear::{accumulate, linear_rows};
+-use chibi_core::ops::{add, add_scaled, gelu, glu, layer_norm, normed, silu, softmax};
++use chibi_core::ops::{add, add_product, add_scaled, gelu, glu, layer_norm, normed, silu, softmax};
++use chibi_core::rounded;
+ use chibi_core::weights::Weights;
+ 
+ use crate::fbank::{Fbank, N_MELS};
+@@ -15,11 +16,17 @@ pub struct Linear<'a> {
+     pub b: Option<&'a [f32]>,
+     pub inputs: usize,
+     pub outputs: usize,
++    /// Whether the inputs are rounded to 8 bits, where `rounded` takes the matrix.
++    pub rounded: bool,
+ }
+ 
+ impl Linear<'_> {
+     pub fn apply(&self, x: &[f32], rows: usize) -> Vec<f32> {
+-        linear_rows(x, &self.w, self.b, rows, self.inputs, self.outputs)
++        match self.w {
++            Weights::Q4(raw) if self.rounded && rounded::takes(&self.w, self.inputs, self.outputs) =>
++                rounded::rows(x, raw, self.b, rows, self.inputs, self.outputs),
++            _ => linear_rows(x, &self.w, self.b, rows, self.inputs, self.outputs),
++        }
+     }
+ }
+ 
+@@ -137,6 +144,7 @@ impl<'a> Lookup<'_, 'a> {
+             b: Some(self.f32(&format!("{name}.bias"), &[outputs])?),
+             inputs,
+             outputs,
++            rounded: false,
+         })
+     }
+ 
+@@ -273,7 +281,20 @@ impl<'a> Model<'a> {
+         })
+     }
+ 
+-    /// log-mel [frames, 80] -> [T', d] and T'. The second convolution runs on 16 of its output frames at a time, over only
++    /// Rounds the inputs of the encoder's Q4_1 matrices to 8 bits from now on, which on 32-bit NEON makes them about twice as
++    /// fast. The outputs are then close to the reference's, not the same.
++    pub fn round_encoder_inputs(&mut self) {
++        for b in &mut self.blocks {
++            for l in [&mut b.ff1.up, &mut b.ff1.down, &mut b.qkv, &mut b.out, &mut b.conv_up, &mut b.conv_down, &mut b.ff2.up,
++                      &mut b.ff2.down] {
++                l.rounded = true;
++            }
++        }
++        self.conv2.rounded = true;
++        self.sub_out.rounded = true;
++    }
++
++    /// log-mel [frames, 80] -> [T', d] and T'. The second convolution runs on 8 of its output frames at a time, over only
+     /// the first convolution's rows those frames read, so that a long utterance's patches are never held whole.
+     pub fn subsample(&self, feats: &[f32], frames: usize) -> (Vec<f32>, usize) {
+         let ch = self.channels;
+@@ -283,7 +304,7 @@ impl<'a> Model<'a> {
+         let t2 = if t1 >= 3 { (t1 - 3) / 2 + 1 } else { 0 };
+         let d = self.c.d;
+         let mut out = vec![0f32; t2 * d];
+-        const CHUNK: usize = 16;
++        const CHUNK: usize = 8;
+         let mut start = 0;
+         while start < t2 {
+             let end = (start + CHUNK).min(t2);
+@@ -376,9 +397,7 @@ impl<'a> Model<'a> {
+             let back = taps - 1 - k;
+             for t in back..rows {
+                 let (ys, xs) = (&mut y[t * d..(t + 1) * d], &g[(t - back) * d..(t - back + 1) * d]);
+-                for ((yv, xv), wv) in ys.iter_mut().zip(xs).zip(wk) {
+-                    *yv += xv * wv;
+-                }
++                add_product(ys, xs, wk);
+             }
+         }
+         block.conv_norm2.apply(&mut y);
+diff --git a/crates/asr/src/stream.rs b/crates/asr/src/stream.rs
+index b850ffa..82c6613 100644
+--- a/crates/asr/src/stream.rs
++++ b/crates/asr/src/stream.rs
+@@ -4,7 +4,7 @@
+ //! GLU outputs of each block gives what the whole utterance at once would. The log-mel and subsampling of a chunk read only
+ //! the audio it needs; one subsampled frame reads 7 log-mel frames, so 3 log-mel frames at each border are computed twice.
+ use chibi_core::linear::accumulate;
+-use chibi_core::ops::{add, add_scaled, argmax, glu, log_softmax, silu, softmax};
++use chibi_core::ops::{add, add_product, add_scaled, argmax, glu, log_softmax, silu, softmax};
+ use serde_json::json;
+ 
+ use crate::fbank::{HOP, WIN};
+@@ -96,9 +96,7 @@ impl Model<'_> {
+         for (k, wk) in block.depthwise.chunks_exact(d).enumerate() {
+             for t in 0..rows {
+                 let (ys, xs) = (&mut y[t * d..(t + 1) * d], &ext[(t + k) * d..(t + k + 1) * d]);
+-                for ((yv, xv), wv) in ys.iter_mut().zip(xs).zip(wk) {
+-                    *yv += xv * wv;
+-                }
++                add_product(ys, xs, wk);
+             }
+         }
+         state.conv = ext[rows * d..].to_vec();
+@@ -114,6 +112,22 @@ impl Model<'_> {
+         self.stream_with(samples, now, &mut |_| {})
+     }
+ 
++    /// `stream_with` without the display text's CTC head, whose 4,646 outputs cost about 19M products a chunk: {kana,
++    /// frames, chunks}.
++    pub fn stream_kana_with(&self, samples: &[f32], now: &dyn Fn() -> f64, encoded: &mut dyn FnMut(&[f32])) -> serde_json::Value {
++        if samples.len() < WIN {
++            return json!({"kana": "", "frames": 0, "chunks": []});
++        }
++        let total = stream_frames(samples.len());
++        let mut streamed = self.streamed();
++        let mut chunks = Vec::new();
++        while streamed.frames < total {
++            let end = (streamed.frames + self.c.chunk).min(total);
++            chunks.push(self.stream_chunk(&mut streamed, samples, end, false, now, encoded));
++        }
++        json!({"kana": self.stream_texts(&streamed).0, "frames": total, "chunks": chunks})
++    }
++
+     /// `stream`, giving `encoded` each chunk's encoder output [rows, d], for the check.
+     pub fn stream_with(&self, samples: &[f32], now: &dyn Fn() -> f64, encoded: &mut dyn FnMut(&[f32])) -> serde_json::Value {
+         if samples.len() < WIN {
+@@ -124,7 +138,7 @@ impl Model<'_> {
+         let mut chunks = Vec::new();
+         while streamed.frames < total {
+             let end = (streamed.frames + self.c.chunk).min(total);
+-            chunks.push(self.stream_chunk(&mut streamed, samples, end, now, encoded));
++            chunks.push(self.stream_chunk(&mut streamed, samples, end, true, now, encoded));
+         }
+         let (kana, ctc) = self.stream_texts(&streamed);
+         json!({"kana": kana, "ctc": ctc, "frames": total, "chunks": chunks})
+@@ -151,14 +165,15 @@ impl Model<'_> {
+         let before = streamed.frames;
+         while stream_frames(samples.len()) >= streamed.frames + self.c.chunk {
+             let end = streamed.frames + self.c.chunk;
+-            self.stream_chunk(streamed, samples, end, now, encoded);
++            self.stream_chunk(streamed, samples, end, true, now, encoded);
+         }
+         streamed.frames > before
+     }
+ 
+     /// Reads the subsampled frames from where `streamed` stopped up to `end`, out of the utterance's `samples` from its
+-    /// start, and gives the milliseconds of each stage. `encoded` gets the encoder's output [rows, d].
+-    fn stream_chunk(&self, streamed: &mut Streamed, samples: &[f32], end: usize, now: &dyn Fn() -> f64,
++    /// start, and gives the milliseconds of each stage. Without `text` only the kana head reads the encoder's output.
++    /// `encoded` gets that output [rows, d].
++    fn stream_chunk(&self, streamed: &mut Streamed, samples: &[f32], end: usize, text: bool, now: &dyn Fn() -> f64,
+                         encoded: &mut dyn FnMut(&[f32])) -> serde_json::Value {
+         let start = streamed.frames;
+         let half = self.c.d / self.c.heads / 2;
+@@ -188,11 +203,13 @@ impl Model<'_> {
+         let t_enc = now();
+         encoded(&x);
+         streamed.kana.extend(self.kana_logits(&x, rows).chunks_exact(self.c.n_tokens).map(argmax));
+-        let mut lp = self.text_logits(&x, rows);
+-        for row in lp.chunks_exact_mut(self.c.n_text) {
+-            log_softmax(row);
++        if text {
++            let mut lp = self.text_logits(&x, rows);
++            for row in lp.chunks_exact_mut(self.c.n_text) {
++                log_softmax(row);
++            }
++            streamed.text.extend(lp.chunks_exact(self.c.n_text).map(argmax));
+         }
+-        streamed.text.extend(lp.chunks_exact(self.c.n_text).map(argmax));
+         let t_heads = now();
+         streamed.frames = end;
+         json!({"rows": rows, "fbank": t_fbank - t0, "subsample": t_sub - t_fbank, "encoder": t_enc - t_sub,
+diff --git a/crates/core/src/keep.rs b/crates/core/src/keep.rs
+new file mode 100644
+index 0000000..958829e
+--- /dev/null
++++ b/crates/core/src/keep.rs
+@@ -0,0 +1,76 @@
++//! An allocator that keeps freed blocks of 16 KiB and more for the next request of their size (rounded up to a power of
++//! two). Android's returns them to the system, and every chunk then pays for some 4,000 page faults.
++use std::alloc::{GlobalAlloc, Layout, System};
++use std::cell::UnsafeCell;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++const FIRST: usize = 14;
++const CLASSES: usize = 12;
++
++pub struct Keep {
++    busy: AtomicBool,
++    /// The first free block of each size; a free block begins with the address of the next.
++    free: UnsafeCell<[*mut u8; CLASSES]>,
++}
++
++unsafe impl Sync for Keep {}
++
++fn class(size: usize, align: usize) -> Option<usize> {
++    let c = size.next_power_of_two().trailing_zeros() as usize;
++    (c >= FIRST && c < FIRST + CLASSES && align <= 64).then_some(c - FIRST)
++}
++
++impl Keep {
++    pub const fn new() -> Self {
++        Keep { busy: AtomicBool::new(false), free: UnsafeCell::new([std::ptr::null_mut(); CLASSES]) }
++    }
++
++    fn locked<T>(&self, f: impl FnOnce(&mut [*mut u8; CLASSES]) -> T) -> T {
++        while self.busy.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
++            std::hint::spin_loop();
++        }
++        let out = f(unsafe { &mut *self.free.get() });
++        self.busy.store(false, Ordering::Release);
++        out
++    }
++}
++
++unsafe impl GlobalAlloc for Keep {
++    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
++        let Some(c) = class(l.size(), l.align()) else { return unsafe { System.alloc(l) } };
++        let kept = self.locked(|free| {
++            let p = free[c];
++            if !p.is_null() {
++                free[c] = unsafe { p.cast::<*mut u8>().read() };
++            }
++            p
++        });
++        if kept.is_null() { unsafe { System.alloc(Layout::from_size_align_unchecked(1 << (FIRST + c), 64)) } } else { kept }
++    }
++
++    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
++        match class(l.size(), l.align()) {
++            Some(c) => self.locked(|free| unsafe {
++                p.cast::<*mut u8>().write(free[c]);
++                free[c] = p;
++            }),
++            None => unsafe { System.dealloc(p, l) },
++        }
++    }
++
++    unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
++        unsafe {
++            match (class(l.size(), l.align()), class(size, l.align())) {
++                (Some(a), Some(b)) if a == b => return p,
++                (None, None) => return System.realloc(p, l, size),
++                _ => {}
++            }
++            let new = self.alloc(Layout::from_size_align_unchecked(size, l.align()));
++            if !new.is_null() {
++                std::ptr::copy_nonoverlapping(p, new, size.min(l.size()));
++                self.dealloc(p, l);
++            }
++            new
++        }
++    }
++}
+diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
+index 9e7b076..3f7c3c5 100644
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -1,8 +1,18 @@
++// Rust 1.95 keeps 32-bit ARM's NEON intrinsics and its `target_feature = "neon"` cfg unstable: build for armv7 with
++// RUSTC_BOOTSTRAP=1 and -C target-cpu=cortex-a53 -C target-feature=+neon. Without them the scalar code is built.
++#![cfg_attr(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"), feature(stdarch_arm_neon_intrinsics))]
+ pub mod fastmath;
+ pub mod gguf;
+ pub mod integer;
+ pub mod linear;
+ pub mod memory;
++#[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++pub mod neon;
++#[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++mod neon_kernel;
++#[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++mod keep;
+ pub mod npy;
+ pub mod ops;
++pub mod rounded;
+ pub mod weights;
+diff --git a/crates/core/src/linear.rs b/crates/core/src/linear.rs
+index 57ee275..972b3f4 100644
+--- a/crates/core/src/linear.rs
++++ b/crates/core/src/linear.rs
+@@ -95,6 +95,14 @@ fn columns(x: &[f32], xs: usize, w: &[f32], stride: usize, column: usize, rows:
+ 
+ /// y[rows, outputs] += x[rows, inputs] · w[inputs, outputs].
+ pub fn accumulate(x: &[f32], w: &[f32], rows: usize, inputs: usize, outputs: usize, y: &mut [f32]) {
++    #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++    return crate::neon::accumulate(x, w, rows, inputs, outputs, y);
++    #[cfg(not(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4")))]
++    accumulate_portable(x, w, rows, inputs, outputs, y);
++}
++
++#[cfg_attr(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"), allow(dead_code))]
++fn accumulate_portable(x: &[f32], w: &[f32], rows: usize, inputs: usize, outputs: usize, y: &mut [f32]) {
+     assert!(x.len() >= rows * inputs && w.len() >= inputs * outputs && y.len() >= rows * outputs);
+     let mut o = 0;
+     while o < outputs {
+@@ -157,6 +165,18 @@ fn transposed(lines: &[f32], span: usize, n: usize, tile: &mut [f32]) {
+ /// x[rows, inputs] · w[outputs, inputs]ᵀ + bias. The inputs go through in spans; y holds each output's sum between spans, so
+ /// each output still adds its inputs in input order.
+ pub fn linear_rows(x: &[f32], w: &Weights, bias: Option<&[f32]>, rows: usize, inputs: usize, outputs: usize) -> Vec<f32> {
++    #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++    {
++        let mut y = repeated(bias, rows, outputs);
++        crate::neon::add_rows(x, w, rows, inputs, outputs, &mut y);
++        y
++    }
++    #[cfg(not(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4")))]
++    linear_rows_portable(x, w, bias, rows, inputs, outputs)
++}
++
++#[cfg_attr(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"), allow(dead_code))]
++fn linear_rows_portable(x: &[f32], w: &Weights, bias: Option<&[f32]>, rows: usize, inputs: usize, outputs: usize) -> Vec<f32> {
+     assert!(x.len() >= rows * inputs);
+     let mut y = repeated(bias, rows, outputs);
+     let span = SPAN.min(inputs);
+@@ -236,7 +256,10 @@ mod tests {
+             }
+         }
+         let mut want = repeated(Some(&bias), rows, outputs);
+-        accumulate(&x, &by_inputs, rows, inputs, outputs, &mut want);
++        accumulate_portable(&x, &by_inputs, rows, inputs, outputs, &mut want);
++        let mut dense_got = repeated(Some(&bias), rows, outputs);
++        accumulate(&x, &by_inputs, rows, inputs, outputs, &mut dense_got);
++        assert!(dense_got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "accumulate {rows} x {inputs} -> {outputs}");
+         let got = linear_rows(&x, w, Some(&bias), rows, inputs, outputs);
+         assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{rows} x {inputs} -> {outputs}");
+     }
+@@ -249,6 +272,23 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn rows_add_inputs_in_order_for_q4_1() {
++        for (rows, inputs, outputs) in [(1, 2048, 512), (6, 576, 128), (16, 1024, 40), (304, 1152, 12), (3, 2432, 87)] {
++            let blocks = outputs * inputs / 32;
++            let q = values(blocks * 16, 5);
++            let mut raw = Vec::with_capacity(blocks * 20);
++            for b in 0..blocks {
++                // Float16 scales and minima of both signs, a subnormal among them.
++                let (scale, minimum) = ([0x2400u16, 0x1e55, 0x0123][b % 3], [0xb400u16, 0x3155, 0x8001][b % 3]);
++                raw.extend_from_slice(&scale.to_le_bytes());
++                raw.extend_from_slice(&minimum.to_le_bytes());
++                raw.extend(q[b * 16..(b + 1) * 16].iter().map(|v| (v * 127.0) as i8 as u8));
++            }
++            same_as_columns(&Weights::Q4(&raw), rows, inputs, outputs);
++        }
++    }
++
+     #[test]
+     fn rows_add_inputs_in_order_for_q8_0() {
+         for (rows, inputs, outputs) in [(1, 2048, 512), (6, 576, 128)] {
+diff --git a/crates/core/src/memory.rs b/crates/core/src/memory.rs
+index 1a6f1f3..16bd13e 100644
+--- a/crates/core/src/memory.rs
++++ b/crates/core/src/memory.rs
+@@ -1,10 +1,15 @@
+ //! The heap, counted, and the place a page writes a model file into.
+-use std::alloc::{GlobalAlloc, Layout, System, alloc};
++use std::alloc::{GlobalAlloc, Layout, alloc};
+ use std::cell::Cell;
+ use std::sync::atomic::{AtomicUsize, Ordering};
+ 
+ struct Counting;
+ 
++#[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++static HEAP: crate::keep::Keep = crate::keep::Keep::new();
++#[cfg(not(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4")))]
++use std::alloc::System as HEAP;
++
+ static LIVE: AtomicUsize = AtomicUsize::new(0);
+ static PEAK: AtomicUsize = AtomicUsize::new(0);
+ 
+@@ -15,7 +20,7 @@ fn grew(size: usize) {
+ 
+ unsafe impl GlobalAlloc for Counting {
+     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+-        let p = unsafe { System.alloc(layout) };
++        let p = unsafe { HEAP.alloc(layout) };
+         if !p.is_null() {
+             grew(layout.size());
+         }
+@@ -23,7 +28,7 @@ unsafe impl GlobalAlloc for Counting {
+     }
+ 
+     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+-        let p = unsafe { System.alloc_zeroed(layout) };
++        let p = unsafe { HEAP.alloc_zeroed(layout) };
+         if !p.is_null() {
+             grew(layout.size());
+         }
+@@ -31,12 +36,12 @@ unsafe impl GlobalAlloc for Counting {
+     }
+ 
+     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+-        unsafe { System.dealloc(ptr, layout) };
++        unsafe { HEAP.dealloc(ptr, layout) };
+         LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+     }
+ 
+     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+-        let p = unsafe { System.realloc(ptr, layout, new_size) };
++        let p = unsafe { HEAP.realloc(ptr, layout, new_size) };
+         if !p.is_null() {
+             LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+             grew(new_size);
+diff --git a/crates/core/src/neon.rs b/crates/core/src/neon.rs
+new file mode 100644
+index 0000000..f73294a
+--- /dev/null
++++ b/crates/core/src/neon.rs
+@@ -0,0 +1,753 @@
++//! Kernels for 32-bit ARM with NEON and VFPv4, scheduled for Cortex-A53. LLVM does not turn float32 loops into NEON here,
++//! since NEON flushes subnormals to zero, so without these every product is scalar.
++//!
++//! Each kernel does the scalar code's operations in the same order and without fused multiply-adds (`vmla.f32` rounds the
++//! product), so subnormals aside the outputs are bit-identical to the scalar build's.
++use core::arch::arm::*;
++use core::arch::asm;
++
++use crate::neon_kernel::{kernel4, kernel6, rounded8};
++use crate::weights::{BLOCK, Weights};
++
++/// Output columns per tile.
++const COLUMNS: usize = 8;
++/// Inputs per tile: 256 inputs by 8 outputs are 8 KB, a quarter of the first-level cache.
++const SPAN: usize = 256;
++
++/// The rows from r that one kernel call takes, and that kernel's rows: six, or four where no more than four are left. Rows
++/// past the last are zeros.
++fn panel(rows: usize, r: usize) -> (usize, usize) {
++    let left = rows - r;
++    if left > 4 { (left.min(6), 6) } else { (left, 4) }
++}
++
++/// x[rows, inputs] with each panel's rows side by side: a panel of R rows from r starts at r * inputs and holds
++/// [inputs][R].
++struct Packed {
++    values: Vec<f32>,
++    rows: usize,
++    inputs: usize,
++}
++
++impl Packed {
++    fn of(x: &[f32], rows: usize, inputs: usize) -> Packed {
++        assert!(x.len() >= rows * inputs);
++        let mut values: Vec<f32> = Vec::with_capacity(rows.next_multiple_of(6).max(4) * inputs);
++        let mut r = 0;
++        while r < rows {
++            let (taken, wide) = panel(rows, r);
++            let to = values.spare_capacity_mut()[..wide * inputs].as_mut_ptr().cast::<f32>();
++            unsafe {
++                let from = x.as_ptr().add(r * inputs);
++                match (wide, taken) {
++                    (6, 6) => pack::<6>(from, inputs, to),
++                    (4, 4) => pack::<4>(from, inputs, to),
++                    _ => {
++                        for i in 0..inputs {
++                            for a in 0..wide {
++                                *to.add(i * wide + a) = if a < taken { *from.add(a * inputs + i) } else { 0.0 };
++                            }
++                        }
++                    }
++                }
++                values.set_len(values.len() + wide * inputs);
++            }
++            r += taken;
++        }
++        Packed { values, rows, inputs }
++    }
++
++    /// y[rows, o..o + width] += x[rows, i0..i0 + n] . tile[n, 8], where `y` holds rows of `outputs`.
++    ///
++    /// # Safety
++    /// y[rows, outputs] is there to write and tile[n, 8] to read.
++    #[allow(clippy::too_many_arguments)]
++    unsafe fn add_tile(&self, i0: usize, n: usize, tile: *const f32, width: usize, y: *mut f32, outputs: usize, o: usize) {
++        assert!(i0 + n <= self.inputs && width <= COLUMNS && o + width <= outputs);
++        let mut acc = [0f32; 6 * COLUMNS];
++        let a = acc.as_mut_ptr();
++        let mut r = 0;
++        while r < self.rows {
++            let (taken, wide) = panel(self.rows, r);
++            unsafe {
++                let x = self.values.as_ptr().add(r * self.inputs + i0 * wide);
++                let y = y.add(r * outputs + o);
++                for l in 0..taken {
++                    copy(y.add(l * outputs), a.add(COLUMNS * l), width);
++                }
++                if wide == 6 { kernel6(x, tile, n, a) } else { kernel4(x, tile, n, a) }
++                for l in 0..taken {
++                    copy(a.add(COLUMNS * l), y.add(l * outputs), width);
++                }
++            }
++            r += taken;
++        }
++    }
++}
++
++#[inline(always)]
++unsafe fn copy(from: *const f32, to: *mut f32, width: usize) {
++    unsafe {
++        if width == COLUMNS {
++            vst1q_f32(to, vld1q_f32(from));
++            vst1q_f32(to.add(4), vld1q_f32(from.add(4)));
++        } else {
++            core::ptr::copy_nonoverlapping(from, to, width);
++        }
++    }
++}
++
++/// to[n][R] = from[R][n].
++unsafe fn pack<const R: usize>(from: *const f32, n: usize, to: *mut f32) {
++    unsafe {
++        let lanes = n / 4 * 4;
++        for i in (0..lanes).step_by(4) {
++            // Rows a and a + 1 of four inputs, as four pairs.
++            for a in (0..R).step_by(2) {
++                let v = vzipq_f32(vld1q_f32(from.add(a * n + i)), vld1q_f32(from.add((a + 1) * n + i)));
++                let at = to.add(i * R + a);
++                vst1_f32(at, vget_low_f32(v.0));
++                vst1_f32(at.add(R), vget_high_f32(v.0));
++                vst1_f32(at.add(2 * R), vget_low_f32(v.1));
++                vst1_f32(at.add(3 * R), vget_high_f32(v.1));
++            }
++        }
++        for i in lanes..n {
++            for a in 0..R {
++                *to.add(i * R + a) = *from.add(a * n + i);
++            }
++        }
++    }
++}
++
++/// Four float16 values, subnormals included, as float32.
++#[inline(always)]
++unsafe fn widen(halves: uint16x4_t) -> float32x4_t {
++    let out: float32x4_t;
++    unsafe { asm!("vcvt.f32.f16 {0}, {1}", lateout(qreg) out, in(dreg) halves, options(pure, nomem, nostack, preserves_flags)) };
++    out
++}
++
++/// Bytes [8 rows][8] turned into [8][8 rows], by three perfect shuffles: a d-register vzip takes one cycle on the A53, a
++/// vtrn three.
++#[inline(always)]
++unsafe fn turned(mut r: [uint8x8_t; 8]) -> [uint8x8_t; 8] {
++    for _ in 0..3 {
++        let z: [uint8x8x2_t; 4] = unsafe { [vzip_u8(r[0], r[4]), vzip_u8(r[1], r[5]), vzip_u8(r[2], r[6]), vzip_u8(r[3], r[7])] };
++        r = [z[0].0, z[0].1, z[1].0, z[1].1, z[2].0, z[2].1, z[3].0, z[3].1];
++    }
++    r
++}
++
++/// A block's weights before scaling, at a 16-byte boundary: 16 bytes for each i < 16, the eight outputs of input i' and of
++/// input i' + 8, where i' = i for i < 8 and i + 8 above.
++#[repr(align(16))]
++struct Nibbles([core::mem::MaybeUninit<u8>; 256]);
++
++/// One input's eight weights.
++#[repr(align(32))]
++#[derive(Clone, Copy)]
++pub struct Eight(pub [f32; COLUMNS]);
++
++/// Turns the 16 bytes at at + j * stride, for j < 8, by three perfect shuffles, and splits them into nibbles. A
++/// d-register vzip takes one cycle on the A53, a vtrn three.
++#[inline(always)]
++unsafe fn split(at: *const u8, stride: usize, out: &mut Nibbles) {
++    unsafe {
++        asm!(
++            "vmov.i8 q0, #15",
++            "vld1.8 {{d16, d17}}, [{at}], {stride}",
++            "vld1.8 {{d18, d19}}, [{at}], {stride}",
++            "vld1.8 {{d20, d21}}, [{at}], {stride}",
++            "vld1.8 {{d22, d23}}, [{at}], {stride}",
++            "vld1.8 {{d24, d25}}, [{at}], {stride}",
++            "vld1.8 {{d26, d27}}, [{at}], {stride}",
++            "vld1.8 {{d28, d29}}, [{at}], {stride}",
++            "vld1.8 {{d30, d31}}, [{at}], {stride}",
++            "vzip.8 d16, d24",
++            "vzip.8 d17, d25",
++            "vzip.8 d18, d26",
++            "vzip.8 d19, d27",
++            "vzip.8 d20, d28",
++            "vzip.8 d21, d29",
++            "vzip.8 d22, d30",
++            "vzip.8 d23, d31",
++            "vzip.8 d16, d20",
++            "vzip.8 d17, d21",
++            "vzip.8 d24, d28",
++            "vzip.8 d25, d29",
++            "vzip.8 d18, d22",
++            "vzip.8 d19, d23",
++            "vzip.8 d26, d30",
++            "vzip.8 d27, d31",
++            "vzip.8 d16, d18",
++            "vzip.8 d17, d19",
++            "vzip.8 d20, d22",
++            "vzip.8 d21, d23",
++            "vzip.8 d24, d26",
++            "vzip.8 d25, d27",
++            "vzip.8 d28, d30",
++            "vzip.8 d29, d31",
++            "vand q4, q8, q0",
++            "vshr.u8 q8, q8, #4",
++            "vst1.8 {{d8, d9}}, [{low}:128]!",
++            "vst1.8 {{d16, d17}}, [{high}:128]!",
++            "vand q4, q9, q0",
++            "vshr.u8 q9, q9, #4",
++            "vst1.8 {{d8, d9}}, [{low}:128]!",
++            "vst1.8 {{d18, d19}}, [{high}:128]!",
++            "vand q4, q10, q0",
++            "vshr.u8 q10, q10, #4",
++            "vst1.8 {{d8, d9}}, [{low}:128]!",
++            "vst1.8 {{d20, d21}}, [{high}:128]!",
++            "vand q4, q11, q0",
++            "vshr.u8 q11, q11, #4",
++            "vst1.8 {{d8, d9}}, [{low}:128]!",
++            "vst1.8 {{d22, d23}}, [{high}:128]!",
++            "vand q4, q12, q0",
++            "vshr.u8 q12, q12, #4",
++            "vst1.8 {{d8, d9}}, [{low}:128]!",
++            "vst1.8 {{d24, d25}}, [{high}:128]!",
++            "vand q4, q13, q0",
++            "vshr.u8 q13, q13, #4",
++            "vst1.8 {{d8, d9}}, [{low}:128]!",
++            "vst1.8 {{d26, d27}}, [{high}:128]!",
++            "vand q4, q14, q0",
++            "vshr.u8 q14, q14, #4",
++            "vst1.8 {{d8, d9}}, [{low}:128]!",
++            "vst1.8 {{d28, d29}}, [{high}:128]!",
++            "vand q4, q15, q0",
++            "vshr.u8 q15, q15, #4",
++            "vst1.8 {{d8, d9}}, [{low}:128]!",
++            "vst1.8 {{d30, d31}}, [{high}:128]!",
++            at = inout(reg) at => _, stride = in(reg) stride,
++            low = inout(reg) out.0.as_mut_ptr() => _, high = inout(reg) out.0.as_mut_ptr().add(128) => _,
++            out("q0") _, out("q4") _, out("q8") _, out("q9") _, out("q10") _, out("q11") _, out("q12") _, out("q13") _, out("q14") _,
++            out("q15") _, options(nostack),
++        );
++    }
++}
++
++/// `split` with 8 taken from every nibble: with its top bit turned, a nibble is that in two's complement.
++#[inline(always)]
++unsafe fn split_less_8(at: *const u8, stride: usize, out: &mut Nibbles) {
++    unsafe {
++        asm!(
++            "vmov.i8 q0, #136",
++            "vld1.8 {{d16, d17}}, [{at}], {stride}",
++            "vld1.8 {{d18, d19}}, [{at}], {stride}",
++            "vld1.8 {{d20, d21}}, [{at}], {stride}",
++            "vld1.8 {{d22, d23}}, [{at}], {stride}",
++            "vld1.8 {{d24, d25}}, [{at}], {stride}",
++            "vld1.8 {{d26, d27}}, [{at}], {stride}",
++            "vld1.8 {{d28, d29}}, [{at}], {stride}",
++            "vld1.8 {{d30, d31}}, [{at}], {stride}",
++            "vzip.8 d16, d24",
++            "vzip.8 d17, d25",
++            "vzip.8 d18, d26",
++            "vzip.8 d19, d27",
++            "vzip.8 d20, d28",
++            "vzip.8 d21, d29",
++            "vzip.8 d22, d30",
++            "vzip.8 d23, d31",
++            "vzip.8 d16, d20",
++            "vzip.8 d17, d21",
++            "vzip.8 d24, d28",
++            "vzip.8 d25, d29",
++            "vzip.8 d18, d22",
++            "vzip.8 d19, d23",
++            "vzip.8 d26, d30",
++            "vzip.8 d27, d31",
++            "vzip.8 d16, d18",
++            "vzip.8 d17, d19",
++            "vzip.8 d20, d22",
++            "vzip.8 d21, d23",
++            "vzip.8 d24, d26",
++            "vzip.8 d25, d27",
++            "vzip.8 d28, d30",
++            "vzip.8 d29, d31",
++            "veor q8, q8, q0",
++            "vshl.i8 q4, q8, #4",
++            "vshr.s8 q8, q8, #4",
++            "vshr.s8 q4, q4, #4",
++            "vst1.8 {{d8, d9}}, [{low}:128]!",
++            "vst1.8 {{d16, d17}}, [{high}:128]!",
++            "veor q9, q9, q0",
++            "vshl.i8 q4, q9, #4",
++            "vshr.s8 q9, q9, #4",
++            "vshr.s8 q4, q4, #4",
++            "vst1.8 {{d8, d9}}, [{low}:128]!",
++            "vst1.8 {{d18, d19}}, [{high}:128]!",
++            "veor q10, q10, q0",
++            "vshl.i8 q4, q10, #4",
++            "vshr.s8 q10, q10, #4",
++            "vshr.s8 q4, q4, #4",
++            "vst1.8 {{d8, d9}}, [{low}:128]!",
++            "vst1.8 {{d20, d21}}, [{high}:128]!",
++            "veor q11, q11, q0",
++            "vshl.i8 q4, q11, #4",
++            "vshr.s8 q11, q11, #4",
++            "vshr.s8 q4, q4, #4",
++            "vst1.8 {{d8, d9}}, [{low}:128]!",
++            "vst1.8 {{d22, d23}}, [{high}:128]!",
++            "veor q12, q12, q0",
++            "vshl.i8 q4, q12, #4",
++            "vshr.s8 q12, q12, #4",
++            "vshr.s8 q4, q4, #4",
++            "vst1.8 {{d8, d9}}, [{low}:128]!",
++            "vst1.8 {{d24, d25}}, [{high}:128]!",
++            "veor q13, q13, q0",
++            "vshl.i8 q4, q13, #4",
++            "vshr.s8 q13, q13, #4",
++            "vshr.s8 q4, q4, #4",
++            "vst1.8 {{d8, d9}}, [{low}:128]!",
++            "vst1.8 {{d26, d27}}, [{high}:128]!",
++            "veor q14, q14, q0",
++            "vshl.i8 q4, q14, #4",
++            "vshr.s8 q14, q14, #4",
++            "vshr.s8 q4, q4, #4",
++            "vst1.8 {{d8, d9}}, [{low}:128]!",
++            "vst1.8 {{d28, d29}}, [{high}:128]!",
++            "veor q15, q15, q0",
++            "vshl.i8 q4, q15, #4",
++            "vshr.s8 q15, q15, #4",
++            "vshr.s8 q4, q4, #4",
++            "vst1.8 {{d8, d9}}, [{low}:128]!",
++            "vst1.8 {{d30, d31}}, [{high}:128]!",
++            at = inout(reg) at => _, stride = in(reg) stride,
++            low = inout(reg) out.0.as_mut_ptr() => _, high = inout(reg) out.0.as_mut_ptr().add(128) => _,
++            out("q0") _, out("q4") _, out("q8") _, out("q9") _, out("q10") _, out("q11") _, out("q12") _, out("q13") _, out("q14") _,
++            out("q15") _, options(nostack),
++        );
++    }
++}
++
++/// tile[i][j] = nibble [i][j] * scale[j] + minimum[j] for the 32 inputs of a block, with the float16 scale and minimum of
++/// output j at at + j * stride.
++#[inline(always)]
++unsafe fn scale(nibbles: &Nibbles, at: *const u8, stride: usize, tile: *mut Eight) {
++    unsafe {
++        asm!(
++            "vld1.32 {{d8[0]}}, [{at}], {stride}",
++            "vld1.32 {{d8[1]}}, [{at}], {stride}",
++            "vld1.32 {{d9[0]}}, [{at}], {stride}",
++            "vld1.32 {{d9[1]}}, [{at}], {stride}",
++            "vld1.32 {{d10[0]}}, [{at}], {stride}",
++            "vld1.32 {{d10[1]}}, [{at}], {stride}",
++            "vld1.32 {{d11[0]}}, [{at}], {stride}",
++            "vld1.32 {{d11[1]}}, [{at}]",
++            "vuzp.16 q4, q5",
++            "vcvt.f32.f16 q0, d8",
++            "vcvt.f32.f16 q1, d9",
++            "vcvt.f32.f16 q2, d10",
++            "vcvt.f32.f16 q3, d11",
++            "mov {n}, #16",
++            ".p2align 3",
++            "2:",
++            "vld1.8 {{d8, d9}}, [{b}:128]!",
++            "vmovl.u8 q5, d8",
++            "vmovl.u8 q4, d9",
++            "vmovl.u16 q8, d10",
++            "vmovl.u16 q9, d11",
++            "vmovl.u16 q10, d8",
++            "vmovl.u16 q11, d9",
++            "vcvt.f32.u32 q8, q8",
++            "vcvt.f32.u32 q9, q9",
++            "vcvt.f32.u32 q10, q10",
++            "vcvt.f32.u32 q11, q11",
++            "vmul.f32 q8, q8, q0",
++            "vmul.f32 q9, q9, q1",
++            "vmul.f32 q10, q10, q0",
++            "vmul.f32 q11, q11, q1",
++            "vadd.f32 q8, q8, q2",
++            "vadd.f32 q9, q9, q3",
++            "vadd.f32 q10, q10, q2",
++            "vadd.f32 q11, q11, q3",
++            "subs {n}, {n}, #1",
++            "vst1.32 {{d16, d17, d18, d19}}, [{first}:128]!",
++            "vst1.32 {{d20, d21, d22, d23}}, [{second}:128]!",
++            // After inputs 0-7 and 8-15 come 16-23 and 24-31.
++            "cmp {n}, #8",
++            "itt eq",
++            "addeq {first}, {first}, #256",
++            "addeq {second}, {second}, #256",
++            "cmp {n}, #0",
++            "bne 2b",
++            at = inout(reg) at => _, stride = in(reg) stride, b = inout(reg) nibbles.0.as_ptr() => _,
++            first = inout(reg) tile => _, second = inout(reg) tile.add(8) => _, n = out(reg) _,
++            out("q0") _, out("q1") _, out("q2") _, out("q3") _, out("q4") _, out("q5") _, out("q8") _, out("q9") _, out("q10") _, out("q11") _,
++            options(nostack),
++        );
++    }
++}
++
++/// How far ahead of a tile's blocks the file is asked for: the blocks of the tile two after it along the outputs.
++const AHEAD: usize = 2 * COLUMNS;
++
++/// tile[i][j] = value i of the Q4_1 blocks at at + j * stride, for i < 32 blocks.
++///
++/// # Safety
++/// The blocks of the eight outputs are there to read, and tile[32 blocks] to write.
++pub unsafe fn tile_q4(at: *const u8, stride: usize, blocks: usize, tile: *mut Eight) {
++    let mut nibbles = Nibbles([core::mem::MaybeUninit::uninit(); 256]);
++    unsafe {
++        for b in 0..blocks {
++            let at = at.add(20 * b);
++            if b % 3 == 0 {
++                for j in 0..COLUMNS {
++                    // Past the file's end this asks for nothing that is read.
++                    asm!("pld [{0}]", in(reg) at.wrapping_add((AHEAD + j) * stride), options(nostack, preserves_flags, readonly));
++                }
++            }
++            split(at.add(4), stride, &mut nibbles);
++            scale(&nibbles, at, stride, tile.add(BLOCK * b));
++        }
++    }
++}
++
++/// `tile_q4` for Q8_0 blocks.
++unsafe fn tile_q8(rows: [*const u8; COLUMNS], blocks: usize, tile: *mut f32) {
++    unsafe {
++        for b in 0..blocks {
++            let at: [*const u8; COLUMNS] = core::array::from_fn(|j| rows[j].add(34 * b));
++            let d: [u16; COLUMNS] = core::array::from_fn(|j| at[j].cast::<u16>().read_unaligned());
++            let (d0, d1) = (widen(vld1_u16(d.as_ptr())), widen(vld1_u16(d.as_ptr().add(4))));
++            for part in 0..4 {
++                let r = |j: usize| vld1_u8(at[j].add(2 + 8 * part));
++                for (i, v) in turned([r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7)]).into_iter().enumerate() {
++                    let v = vmovl_s8(vreinterpret_s8_u8(v));
++                    let (a, c) = (vcvtq_f32_s32(vmovl_s16(vget_low_s16(v))), vcvtq_f32_s32(vmovl_s16(vget_high_s16(v))));
++                    let p = tile.add((BLOCK * b + 8 * part + i) * COLUMNS);
++                    vst1q_f32(p, vmulq_f32(a, d0));
++                    vst1q_f32(p.add(4), vmulq_f32(c, d1));
++                }
++            }
++        }
++    }
++}
++
++/// tile[i][j] = weight [o + j, i0 + i] of w[outputs, inputs], for i < n and j < width.
++fn fill(w: &Weights, inputs: usize, o: usize, width: usize, i0: usize, n: usize, line: &mut [f32], tile: &mut [Eight]) {
++    assert!(tile.len() >= n && line.len() >= n);
++    let whole = width == COLUMNS && inputs.is_multiple_of(BLOCK) && i0.is_multiple_of(BLOCK) && n.is_multiple_of(BLOCK);
++    // The eight outputs' blocks from input i0, and the bytes of one output.
++    let blocks = |raw: &[u8], size: usize| {
++        let (start, stride) = ((o * inputs + i0) / BLOCK * size, inputs / BLOCK * size);
++        (raw[start..start + 7 * stride + n / BLOCK * size].as_ptr(), stride)
++    };
++    match *w {
++        Weights::Q4(raw) if whole => {
++            let (at, stride) = blocks(raw, 20);
++            unsafe { tile_q4(at, stride, n / BLOCK, tile.as_mut_ptr()) }
++        }
++        Weights::Q8(raw) if whole => {
++            let (at, stride) = blocks(raw, 34);
++            unsafe { tile_q8(core::array::from_fn(|j| at.wrapping_add(j * stride)), n / BLOCK, tile.as_mut_ptr().cast()) }
++        }
++        _ => {
++            for j in 0..width {
++                w.values((o + j) * inputs + i0, n, line);
++                for i in 0..n {
++                    tile[i].0[j] = line[i];
++                }
++            }
++        }
++    }
++}
++
++/// y[rows, outputs] += x[rows, inputs] . w[outputs, inputs]T.
++pub fn add_rows(x: &[f32], w: &Weights, rows: usize, inputs: usize, outputs: usize, y: &mut [f32]) {
++    assert!(y.len() >= rows * outputs);
++    let x = Packed::of(x, rows, inputs);
++    let span = SPAN.min(inputs);
++    let mut tile = vec![Eight([0.0; COLUMNS]); span];
++    let mut line = vec![0f32; span];
++    for o in (0..outputs).step_by(COLUMNS) {
++        let width = (outputs - o).min(COLUMNS);
++        for i0 in (0..inputs).step_by(span) {
++            let n = (inputs - i0).min(span);
++            fill(w, inputs, o, width, i0, n, &mut line, &mut tile);
++            unsafe { x.add_tile(i0, n, tile.as_ptr().cast(), width, y.as_mut_ptr(), outputs, o) };
++        }
++    }
++}
++
++/// y[rows, outputs] += x[rows, inputs] . w[inputs, outputs].
++pub fn accumulate(x: &[f32], w: &[f32], rows: usize, inputs: usize, outputs: usize, y: &mut [f32]) {
++    assert!(w.len() >= inputs * outputs && y.len() >= rows * outputs);
++    let x = Packed::of(x, rows, inputs);
++    let mut tile = vec![0f32; inputs * COLUMNS];
++    for o in (0..outputs).step_by(COLUMNS) {
++        let width = (outputs - o).min(COLUMNS);
++        for i in 0..inputs {
++            unsafe { copy(w.as_ptr().add(i * outputs + o), tile.as_mut_ptr().add(i * COLUMNS), width) };
++        }
++        unsafe { x.add_tile(0, inputs, tile.as_ptr(), width, y.as_mut_ptr(), outputs, o) };
++    }
++}
++
++/// `rounded::rows` without the bias, which is in y.
++pub fn add_rounded(x: &[f32], raw: &[u8], rows: usize, inputs: usize, outputs: usize, y: &mut [f32]) {
++    let blocks = inputs / BLOCK;
++    assert!(x.len() >= rows * inputs && raw.len() >= outputs * blocks * 20 && y.len() >= rows * outputs);
++    assert!(inputs.is_multiple_of(BLOCK) && outputs.is_multiple_of(COLUMNS));
++    let panels = rows.div_ceil(8);
++    // [panel][block][group of 4 inputs][8 rows][4] and [panel][block][scales of 8 rows, then their sums]
++    let mut values = vec![0i16; panels * 8 * inputs];
++    let mut scales = vec![0f32; panels * blocks * 16];
++    for r in 0..rows {
++        for b in 0..blocks {
++            let at = r / 8 * blocks + b;
++            unsafe {
++                let to = values.as_mut_ptr().add(at * 8 * BLOCK + r % 8 * 4);
++                let (scale, sum) = round(x.as_ptr().add(r * inputs + b * BLOCK), to);
++                scales[at * 16 + r % 8] = scale;
++                scales[at * 16 + 8 + r % 8] = sum;
++            }
++        }
++    }
++    const NONE: Nibbles = Nibbles([core::mem::MaybeUninit::uninit(); 256]);
++    let mut nibbles: Vec<Nibbles> = (0..blocks).map(|_| NONE).collect();
++    let mut weights = vec![0f32; blocks * 16];
++    let stride = 20 * blocks;
++    for o in (0..outputs).step_by(COLUMNS) {
++        for (b, (nibbles, weights)) in nibbles.iter_mut().zip(weights.chunks_exact_mut(16)).enumerate() {
++            unsafe {
++                let at = raw.as_ptr().add(o * stride + 20 * b);
++                if b % 3 == 0 {
++                    for j in 0..COLUMNS {
++                        // Past the file's end this asks for nothing that is read.
++                        asm!("pld [{0}]", in(reg) at.wrapping_add((AHEAD + j) * stride), options(nostack, preserves_flags, readonly));
++                    }
++                }
++                split_less_8(at.add(4), stride, nibbles);
++                let (d, m) = scales_of(at, stride);
++                for h in 0..2 {
++                    vst1q_f32(weights.as_mut_ptr().add(4 * h), d[h]);
++                    vst1q_f32(weights.as_mut_ptr().add(8 + 4 * h), vaddq_f32(m[h], vmulq_f32(d[h], vdupq_n_f32(8.0))));
++                }
++            }
++        }
++        for p in 0..panels {
++            let mut acc = [0f32; 64];
++            let taken = (rows - 8 * p).min(8);
++            unsafe {
++                for l in 0..taken {
++                    copy(y.as_ptr().add((8 * p + l) * outputs + o), acc.as_mut_ptr().add(8 * l), 8);
++                }
++                rounded8(values.as_ptr().add(p * 8 * inputs), nibbles.as_ptr().cast(), weights.as_ptr(),
++                         scales.as_ptr().add(p * blocks * 16), blocks, acc.as_mut_ptr());
++                for l in 0..taken {
++                    copy(acc.as_ptr().add(8 * l), y.as_mut_ptr().add((8 * p + l) * outputs + o), 8);
++                }
++            }
++        }
++    }
++}
++
++/// The float16 scales and minima at at + j * stride, for j < 8.
++#[inline(always)]
++unsafe fn scales_of(at: *const u8, stride: usize) -> ([float32x4_t; 2], [float32x4_t; 2]) {
++    unsafe {
++        let four = |j: usize| {
++            let mut h = vdupq_n_u32(0);
++            h = vld1q_lane_u32::<0>(at.add(j * stride).cast(), h);
++            h = vld1q_lane_u32::<1>(at.add((j + 1) * stride).cast(), h);
++            h = vld1q_lane_u32::<2>(at.add((j + 2) * stride).cast(), h);
++            h = vld1q_lane_u32::<3>(at.add((j + 3) * stride).cast(), h);
++            (widen(vmovn_u32(h)), widen(vshrn_n_u32::<16>(h)))
++        };
++        let (a, b) = (four(0), four(4));
++        ([a.0, b.0], [a.1, b.1])
++    }
++}
++
++/// `rounded::round` of the 32 values at x: the rounded values go to `to` in fours, 32 apart, and the scale and sum come back.
++#[inline(always)]
++unsafe fn round(x: *const f32, to: *mut i16) -> (f32, f32) {
++    unsafe {
++        let v: [float32x4_t; 8] = [load(x), load(x.add(4)), load(x.add(8)), load(x.add(12)), load(x.add(16)), load(x.add(20)),
++                                   load(x.add(24)), load(x.add(28))];
++        let (mut most, mut lanes) = (vabsq_f32(v[0]), v[0]);
++        for &v in &v[1..] {
++            most = vmaxq_f32(most, vabsq_f32(v));
++            lanes = vaddq_f32(lanes, v);
++        }
++        let most = vmax_f32(vget_low_f32(most), vget_high_f32(most));
++        let largest = vget_lane_f32::<0>(vpmax_f32(most, most));
++        let inverse = vdupq_n_f32(if largest > 0.0 { 127.0 / largest } else { 0.0 });
++        // Adding 1.5 * 2^23 leaves the nearest integer, ties to even, in the low bits.
++        let magic = vdupq_n_f32(12_582_912.0);
++        for (h, &v) in v.iter().enumerate() {
++            let n = vreinterpretq_u32_f32(vaddq_f32(vmulq_f32(v, inverse), magic));
++            vst1_u16(to.add(32 * h).cast(), vmovn_u32(n));
++        }
++        let sum = (vgetq_lane_f32::<0>(lanes) + vgetq_lane_f32::<1>(lanes)) + (vgetq_lane_f32::<2>(lanes) + vgetq_lane_f32::<3>(lanes));
++        (largest * (1.0 / 127.0), sum)
++    }
++}
++
++#[inline(always)]
++unsafe fn load(p: *const f32) -> float32x4_t {
++    unsafe { vld1q_f32(p) }
++}
++
++/// a / b on the VFP, since 32-bit NEON has no division and its reciprocal steps do not round as one.
++#[inline(always)]
++unsafe fn divided(a: float32x4_t, b: float32x4_t) -> float32x4_t {
++    unsafe {
++        let (mut x, mut y) = ([0f32; 4], [0f32; 4]);
++        vst1q_f32(x.as_mut_ptr(), a);
++        vst1q_f32(y.as_mut_ptr(), b);
++        let q: [f32; 4] = core::array::from_fn(|l| x[l] / y[l]);
++        vld1q_f32(q.as_ptr())
++    }
++}
++
++/// exp(x) for x in -87..=88, as `fastmath::exp` and `ops::exp_negative` compute it.
++#[inline(always)]
++unsafe fn exp_bounded(x: float32x4_t) -> float32x4_t {
++    unsafe {
++        // Adding and taking away 1.5 * 2^23 rounds to the nearest integer, ties to even.
++        let magic = vdupq_n_f32(12_582_912.0);
++        let n = vsubq_f32(vaddq_f32(vmulq_f32(x, vdupq_n_f32(core::f32::consts::LOG2_E)), magic), magic);
++        let r = vsubq_f32(vsubq_f32(x, vmulq_f32(n, vdupq_n_f32(0.693_145_75))), vmulq_f32(n, vdupq_n_f32(1.428_606_8e-6)));
++        let mut p = vdupq_n_f32(0.001_391_7);
++        for c in [0.008_333_45, 0.041_666_42, 0.166_666_67, 0.5, 1.0, 1.0] {
++            p = vaddq_f32(vdupq_n_f32(c), vmulq_f32(r, p));
++        }
++        vmulq_f32(p, vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127)))))
++    }
++}
++
++#[inline(always)]
++unsafe fn exp(x: float32x4_t) -> float32x4_t {
++    unsafe { exp_bounded(vminq_f32(vmaxq_f32(x, vdupq_n_f32(-87.0)), vdupq_n_f32(88.0))) }
++}
++
++#[inline(always)]
++unsafe fn erf(x: float32x4_t) -> float32x4_t {
++    unsafe {
++        let (one, a) = (vdupq_n_f32(1.0), vabsq_f32(x));
++        let t = divided(one, vaddq_f32(one, vmulq_f32(vdupq_n_f32(0.327_591_1), a)));
++        let mut p = vdupq_n_f32(1.061_405_4);
++        for c in [-1.453_152_1, 1.421_413_7, -0.284_496_74, 0.254_829_6] {
++            p = vaddq_f32(vdupq_n_f32(c), vmulq_f32(t, p));
++        }
++        let y = vsubq_f32(one, vmulq_f32(vmulq_f32(t, p), exp(vmulq_f32(vnegq_f32(a), a))));
++        vbslq_f32(vcltq_f32(x, vdupq_n_f32(0.0)), vnegq_f32(y), y)
++    }
++}
++
++/// The functions below take whole vectors from the front of their slices and give the number of values done, leaving the
++/// rest to the scalar code.
++pub fn gelu(x: &mut [f32]) -> usize {
++    let lanes = x.len() / 4 * 4;
++    for i in (0..lanes).step_by(4) {
++        unsafe {
++            let p = x.as_mut_ptr().add(i);
++            let v = load(p);
++            let e = erf(vmulq_f32(v, vdupq_n_f32(core::f32::consts::FRAC_1_SQRT_2)));
++            vst1q_f32(p, vmulq_f32(vmulq_f32(vdupq_n_f32(0.5), v), vaddq_f32(vdupq_n_f32(1.0), e)));
++        }
++    }
++    lanes
++}
++
++/// out = a / (1 + exp(-b)).
++///
++/// # Safety
++/// The three hold `count` values each; `out` may be `a` or `b`.
++pub unsafe fn gated(a: *const f32, b: *const f32, out: *mut f32, count: usize) -> usize {
++    let lanes = count / 4 * 4;
++    for i in (0..lanes).step_by(4) {
++        unsafe {
++            let e = vaddq_f32(vdupq_n_f32(1.0), exp(vnegq_f32(load(b.add(i)))));
++            vst1q_f32(out.add(i), divided(load(a.add(i)), e));
++        }
++    }
++    lanes
++}
++
++/// x += scale * y.
++pub fn add_scaled(x: &mut [f32], y: &[f32], scale: f32) -> usize {
++    let lanes = x.len().min(y.len()) / 4 * 4;
++    for i in (0..lanes).step_by(4) {
++        unsafe {
++            let p = x.as_mut_ptr().add(i);
++            vst1q_f32(p, vaddq_f32(load(p), vmulq_f32(vdupq_n_f32(scale), load(y.as_ptr().add(i)))));
++        }
++    }
++    lanes
++}
++
++/// x += y * z.
++pub fn add_product(x: &mut [f32], y: &[f32], z: &[f32]) -> usize {
++    let lanes = x.len().min(y.len()).min(z.len()) / 4 * 4;
++    for i in (0..lanes).step_by(4) {
++        unsafe {
++            let p = x.as_mut_ptr().add(i);
++            vst1q_f32(p, vaddq_f32(load(p), vmulq_f32(load(y.as_ptr().add(i)), load(z.as_ptr().add(i)))));
++        }
++    }
++    lanes
++}
++
++/// row = exp((row - top) * scale) for values at most `top`.
++pub fn exp_below(row: &mut [f32], top: f32, scale: f32) -> usize {
++    let lanes = row.len() / 4 * 4;
++    for i in (0..lanes).step_by(4) {
++        unsafe {
++            let p = row.as_mut_ptr().add(i);
++            let v = vmulq_f32(vsubq_f32(load(p), vdupq_n_f32(top)), vdupq_n_f32(scale));
++            vst1q_f32(p, exp_bounded(vmaxq_f32(v, vdupq_n_f32(-87.0))));
++        }
++    }
++    lanes
++}
++
++/// `ops::layer_norm` of four rows whose width is a multiple of 4, one row in each lane while the means and variances are
++/// added, so that each row adds its values in the scalar loop's order.
++pub fn layer_norm4(rows: &mut [f32], weight: &[f32], bias: &[f32]) {
++    let width = weight.len();
++    assert!(rows.len() == 4 * width && bias.len() == width && width.is_multiple_of(4));
++    let p = rows.as_mut_ptr();
++    unsafe {
++        let columns = |i: usize| {
++            let a = vtrnq_f32(load(p.add(i)), load(p.add(width + i)));
++            let b = vtrnq_f32(load(p.add(2 * width + i)), load(p.add(3 * width + i)));
++            [vcombine_f32(vget_low_f32(a.0), vget_low_f32(b.0)), vcombine_f32(vget_low_f32(a.1), vget_low_f32(b.1)),
++             vcombine_f32(vget_high_f32(a.0), vget_high_f32(b.0)), vcombine_f32(vget_high_f32(a.1), vget_high_f32(b.1))]
++        };
++        let lanes = |v: float32x4_t| {
++            let mut out = [0f32; 4];
++            vst1q_f32(out.as_mut_ptr(), v);
++            out
++        };
++        // Rust's float sum starts at -0.0.
++        let mut sum = vdupq_n_f32(-0.0);
++        for i in (0..width).step_by(4) {
++            for c in columns(i) {
++                sum = vaddq_f32(sum, c);
++            }
++        }
++        let means = lanes(sum).map(|s| s / width as f32);
++        let mean = vld1q_f32(means.as_ptr());
++        let mut squares = vdupq_n_f32(-0.0);
++        for i in (0..width).step_by(4) {
++            for c in columns(i) {
++                let d = vsubq_f32(c, mean);
++                squares = vaddq_f32(squares, vmulq_f32(d, d));
++            }
++        }
++        let scales = lanes(squares).map(|s| 1.0 / (s / width as f32 + 1e-5).sqrt());
++        for l in 0..4 {
++            let (m, s) = (vdupq_n_f32(means[l]), vdupq_n_f32(scales[l]));
++            for i in (0..width).step_by(4) {
++                let at = p.add(l * width + i);
++                let v = vmulq_f32(vmulq_f32(vsubq_f32(load(at), m), s), load(weight.as_ptr().add(i)));
++                vst1q_f32(at, vaddq_f32(v, load(bias.as_ptr().add(i))));
++            }
++        }
++    }
++}
+diff --git a/crates/core/src/neon_kernel.rs b/crates/core/src/neon_kernel.rs
+new file mode 100644
+index 0000000..ee0bba1
+--- /dev/null
++++ b/crates/core/src/neon_kernel.rs
+@@ -0,0 +1,810 @@
++//! Written by tools/neon_kernel.py, which says why the instructions stand in this order.
++use core::arch::asm;
++
++/// acc[6][8] += x[n][6] . w[n][8], added in the inputs' order. The loop holds what it needs of the next step, so it stops
++/// while an input remains and never reads past either array.
++#[inline(never)]
++pub unsafe fn kernel6(x: *const f32, w: *const f32, n: usize, acc: *mut f32) {
++    unsafe {
++        asm!(
++            "vldmia {acc}!, {{d8-d23}}",
++            "vldmia {acc}!, {{d24-d31}}",
++            "sub {acc}, {acc}, #192",
++            "subs {n}, {n}, #5",
++            "blo 3f",
++            "vldmia {x}, {{d0-d2}}",
++            "vldmia {w}, {{d4-d7}}",
++            ".p2align 3",
++            "2:",
++            "vmla.f32 q4, q2, d0[0]",
++            "vldr d1, [{x}, #8]",
++            "vldr d2, [{x}, #16]",
++            "vmla.f32 q6, q2, d0[1]",
++            "vmla.f32 q8, q2, d1[0]",
++            "vldr d6, [{w}, #16]",
++            "vldr d7, [{w}, #24]",
++            "vmla.f32 q10, q2, d1[1]",
++            "vmla.f32 q12, q2, d2[0]",
++            "vmla.f32 q14, q2, d2[1]",
++            "vldr d4, [{w}, #32]",
++            "vmla.f32 q5, q3, d0[0]",
++            "vmla.f32 q7, q3, d0[1]",
++            "vmla.f32 q15, q3, d2[1]",
++            "vldr d0, [{x}, #24]",
++            "vmla.f32 q11, q3, d1[1]",
++            "vmla.f32 q13, q3, d2[0]",
++            "vmla.f32 q9, q3, d1[0]",
++            "vldr d5, [{w}, #40]",
++            "vmla.f32 q4, q2, d0[0]",
++            "vldr d1, [{x}, #32]",
++            "vldr d2, [{x}, #40]",
++            "vmla.f32 q6, q2, d0[1]",
++            "vmla.f32 q8, q2, d1[0]",
++            "vldr d6, [{w}, #48]",
++            "vldr d7, [{w}, #56]",
++            "vmla.f32 q10, q2, d1[1]",
++            "vmla.f32 q12, q2, d2[0]",
++            "vmla.f32 q14, q2, d2[1]",
++            "vldr d4, [{w}, #64]",
++            "vmla.f32 q5, q3, d0[0]",
++            "vmla.f32 q7, q3, d0[1]",
++            "vmla.f32 q15, q3, d2[1]",
++            "vldr d0, [{x}, #48]",
++            "vmla.f32 q11, q3, d1[1]",
++            "vmla.f32 q13, q3, d2[0]",
++            "vmla.f32 q9, q3, d1[0]",
++            "vldr d5, [{w}, #72]",
++            "vmla.f32 q4, q2, d0[0]",
++            "vldr d1, [{x}, #56]",
++            "vldr d2, [{x}, #64]",
++            "vmla.f32 q6, q2, d0[1]",
++            "vmla.f32 q8, q2, d1[0]",
++            "vldr d6, [{w}, #80]",
++            "vldr d7, [{w}, #88]",
++            "vmla.f32 q10, q2, d1[1]",
++            "vmla.f32 q12, q2, d2[0]",
++            "vmla.f32 q14, q2, d2[1]",
++            "vldr d4, [{w}, #96]",
++            "vmla.f32 q5, q3, d0[0]",
++            "vmla.f32 q7, q3, d0[1]",
++            "vmla.f32 q15, q3, d2[1]",
++            "vldr d0, [{x}, #72]",
++            "vmla.f32 q11, q3, d1[1]",
++            "vmla.f32 q13, q3, d2[0]",
++            "vmla.f32 q9, q3, d1[0]",
++            "vldr d5, [{w}, #104]",
++            "vmla.f32 q4, q2, d0[0]",
++            "vldr d1, [{x}, #80]",
++            "vldr d2, [{x}, #88]",
++            "vmla.f32 q6, q2, d0[1]",
++            "vmla.f32 q8, q2, d1[0]",
++            "vldr d6, [{w}, #112]",
++            "vldr d7, [{w}, #120]",
++            "vmla.f32 q10, q2, d1[1]",
++            "vmla.f32 q12, q2, d2[0]",
++            "vmla.f32 q14, q2, d2[1]",
++            "vldr d4, [{w}, #128]",
++            "vmla.f32 q5, q3, d0[0]",
++            "vmla.f32 q7, q3, d0[1]",
++            "vmla.f32 q15, q3, d2[1]",
++            "vldr d0, [{x}, #96]",
++            "vmla.f32 q11, q3, d1[1]",
++            "vmla.f32 q13, q3, d2[0]",
++            "vmla.f32 q9, q3, d1[0]",
++            "vldr d5, [{w}, #136]",
++            "subs.w {n}, {n}, #4",
++            "add.w {x}, {x}, #96",
++            "add.w {w}, {w}, #128",
++            "bhs.w 2b",
++            "3:",
++            "adds {n}, {n}, #5",
++            "beq 5f",
++            "4:",
++            "vldmia {x}!, {{d0-d2}}",
++            "vldmia {w}!, {{d4-d7}}",
++            "vmla.f32 q4, q2, d0[0]",
++            "vmla.f32 q6, q2, d0[1]",
++            "vmla.f32 q8, q2, d1[0]",
++            "vmla.f32 q10, q2, d1[1]",
++            "vmla.f32 q12, q2, d2[0]",
++            "vmla.f32 q14, q2, d2[1]",
++            "vmla.f32 q5, q3, d0[0]",
++            "vmla.f32 q7, q3, d0[1]",
++            "vmla.f32 q9, q3, d1[0]",
++            "vmla.f32 q11, q3, d1[1]",
++            "vmla.f32 q13, q3, d2[0]",
++            "vmla.f32 q15, q3, d2[1]",
++            "subs {n}, {n}, #1",
++            "bne 4b",
++            "5:",
++            "vstmia {acc}!, {{d8-d23}}",
++            "vstmia {acc}!, {{d24-d31}}",
++            x = inout(reg) x => _, w = inout(reg) w => _, n = inout(reg) n => _, acc = inout(reg) acc => _,
++            out("q0") _, out("q1") _, out("q2") _, out("q3") _, out("q4") _, out("q5") _, out("q6") _, out("q7") _, out("q8") _, out("q9") _, out("q10") _, out("q11") _, out("q12") _, out("q13") _, out("q14") _, out("q15") _,
++            options(nostack),
++        );
++    }
++}
++
++/// acc[4][8] += x[n][4] . w[n][8], added in the inputs' order. The loop holds what it needs of the next step, so it stops
++/// while an input remains and never reads past either array.
++#[inline(never)]
++pub unsafe fn kernel4(x: *const f32, w: *const f32, n: usize, acc: *mut f32) {
++    unsafe {
++        asm!(
++            "vldmia {acc}!, {{d16-d31}}",
++            "sub {acc}, {acc}, #128",
++            "subs {n}, {n}, #5",
++            "blo 3f",
++            "vldmia {x}, {{d0-d1}}",
++            "vldmia {w}, {{d4-d7}}",
++            ".p2align 3",
++            "2:",
++            "vmla.f32 q8, q2, d0[0]",
++            "vmla.f32 q10, q2, d0[1]",
++            "vldr d6, [{w}, #16]",
++            "vmla.f32 q12, q2, d1[0]",
++            "vmla.f32 q14, q2, d1[1]",
++            "vldr d4, [{w}, #32]",
++            "vmla.f32 q9, q3, d0[0]",
++            "vmla.f32 q11, q3, d0[1]",
++            "vldr d0, [{x}, #16]",
++            "vldr d5, [{w}, #40]",
++            "vmla.f32 q13, q3, d1[0]",
++            "vmla.f32 q15, q3, d1[1]",
++            "vldr d1, [{x}, #24]",
++            "vldr d7, [{w}, #56]",
++            "vmla.f32 q8, q2, d0[0]",
++            "vmla.f32 q10, q2, d0[1]",
++            "vldr d6, [{w}, #48]",
++            "vmla.f32 q12, q2, d1[0]",
++            "vmla.f32 q14, q2, d1[1]",
++            "vldr d4, [{w}, #64]",
++            "vmla.f32 q9, q3, d0[0]",
++            "vmla.f32 q11, q3, d0[1]",
++            "vldr d0, [{x}, #32]",
++            "vldr d5, [{w}, #72]",
++            "vmla.f32 q13, q3, d1[0]",
++            "vmla.f32 q15, q3, d1[1]",
++            "vldr d1, [{x}, #40]",
++            "vldr d7, [{w}, #88]",
++            "vmla.f32 q8, q2, d0[0]",
++            "vmla.f32 q10, q2, d0[1]",
++            "vldr d6, [{w}, #80]",
++            "vmla.f32 q12, q2, d1[0]",
++            "vmla.f32 q14, q2, d1[1]",
++            "vldr d4, [{w}, #96]",
++            "vmla.f32 q9, q3, d0[0]",
++            "vmla.f32 q11, q3, d0[1]",
++            "vldr d0, [{x}, #48]",
++            "vldr d5, [{w}, #104]",
++            "vmla.f32 q13, q3, d1[0]",
++            "vmla.f32 q15, q3, d1[1]",
++            "vldr d1, [{x}, #56]",
++            "vldr d7, [{w}, #120]",
++            "vmla.f32 q8, q2, d0[0]",
++            "vmla.f32 q10, q2, d0[1]",
++            "vldr d6, [{w}, #112]",
++            "vmla.f32 q12, q2, d1[0]",
++            "vmla.f32 q14, q2, d1[1]",
++            "vldr d4, [{w}, #128]",
++            "vmla.f32 q9, q3, d0[0]",
++            "vmla.f32 q11, q3, d0[1]",
++            "vldr d0, [{x}, #64]",
++            "vldr d5, [{w}, #136]",
++            "vmla.f32 q13, q3, d1[0]",
++            "vmla.f32 q15, q3, d1[1]",
++            "vldr d1, [{x}, #72]",
++            "vldr d7, [{w}, #152]",
++            "subs.w {n}, {n}, #4",
++            "add.w {x}, {x}, #64",
++            "add.w {w}, {w}, #128",
++            "bhs.w 2b",
++            "3:",
++            "adds {n}, {n}, #5",
++            "beq 5f",
++            "4:",
++            "vldmia {x}!, {{d0-d1}}",
++            "vldmia {w}!, {{d4-d7}}",
++            "vmla.f32 q8, q2, d0[0]",
++            "vmla.f32 q10, q2, d0[1]",
++            "vmla.f32 q12, q2, d1[0]",
++            "vmla.f32 q14, q2, d1[1]",
++            "vmla.f32 q9, q3, d0[0]",
++            "vmla.f32 q11, q3, d0[1]",
++            "vmla.f32 q13, q3, d1[0]",
++            "vmla.f32 q15, q3, d1[1]",
++            "subs {n}, {n}, #1",
++            "bne 4b",
++            "5:",
++            "vstmia {acc}!, {{d16-d31}}",
++            x = inout(reg) x => _, w = inout(reg) w => _, n = inout(reg) n => _, acc = inout(reg) acc => _,
++            out("q0") _, out("q1") _, out("q2") _, out("q3") _, out("q8") _, out("q9") _, out("q10") _, out("q11") _, out("q12") _, out("q13") _, out("q14") _, out("q15") _,
++            options(nostack),
++        );
++    }
++}
++
++/// y[8 rows][8] += the products of n blocks of 32 inputs: x[n][8 groups][8 rows][4 inputs], the nibbles less 8 of `split`
++/// w[n][256], scales[n] the 8 outputs' scales and then their minima, rows[n] the 8 rows' scales and then their sums.
++#[inline(never)]
++pub unsafe fn rounded8(x: *const i16, w: *const i8, scales: *const f32, rows: *const f32, n: usize, y: *mut f32) {
++    let mut sums = core::mem::MaybeUninit::<[i64; 16]>::uninit();
++    unsafe {
++        asm!(
++            ".p2align 3",
++            "2:",
++            "vmov.i32 q8, #0",
++            "vmov.i32 q9, #0",
++            "vmov.i32 q10, #0",
++            "vmov.i32 q11, #0",
++            "vmov.i32 q12, #0",
++            "vmov.i32 q13, #0",
++            "vmov.i32 q14, #0",
++            "vmov.i32 q15, #0",
++            "vldr d7, [{x}, #56]",
++            "vldr d3, [{x}, #24]",
++            "vldr d10, [{w}, #16]",
++            "vldr d14, [{w}, #48]",
++            "vldr d4, [{x}, #32]",
++            "vmovl.s8 q5, d10",
++            "vldr d12, [{w}, #32]",
++            "vmovl.s8 q7, d14",
++            "vldr d2, [{x}, #16]",
++            "vmla.i16 q15, q7, d7[3]",
++            "vmla.i16 q11, q5, d3[1]",
++            "vldr d6, [{x}, #48]",
++            "vldr d0, [{x}, #0]",
++            "vldr d5, [{x}, #40]",
++            "vmla.i16 q11, q7, d3[3]",
++            "vldr d8, [{w}, #0]",
++            "vmla.i16 q10, q5, d2[1]",
++            "vmla.i16 q12, q5, d4[1]",
++            "vmla.i16 q12, q7, d4[3]",
++            "vmla.i16 q15, q5, d7[1]",
++            "vmla.i16 q10, q7, d2[3]",
++            "vmla.i16 q13, q7, d5[3]",
++            "vmla.i16 q8, q7, d0[3]",
++            "vmla.i16 q14, q7, d6[3]",
++            "vmovl.s8 q6, d12",
++            "vmovl.s8 q4, d8",
++            "vmla.i16 q13, q5, d5[1]",
++            "vmla.i16 q14, q6, d6[2]",
++            "vmla.i16 q12, q4, d4[0]",
++            "vmla.i16 q11, q4, d3[0]",
++            "vmla.i16 q13, q4, d5[0]",
++            "vldr d1, [{x}, #8]",
++            "vmla.i16 q10, q6, d2[2]",
++            "vmla.i16 q10, q4, d2[0]",
++            "vmla.i16 q8, q5, d0[1]",
++            "vmla.i16 q8, q4, d0[0]",
++            "vmla.i16 q8, q6, d0[2]",
++            "vmla.i16 q15, q4, d7[0]",
++            "vmla.i16 q13, q6, d5[2]",
++            "vmla.i16 q12, q6, d4[2]",
++            "vmla.i16 q11, q6, d3[2]",
++            "vmla.i16 q14, q5, d6[1]",
++            "vmla.i16 q14, q4, d6[0]",
++            "vmla.i16 q15, q6, d7[2]",
++            "vmla.i16 q9, q6, d1[2]",
++            "vmla.i16 q9, q7, d1[3]",
++            "vmla.i16 q9, q4, d1[0]",
++            "vmla.i16 q9, q5, d1[1]",
++            "vldr d7, [{x}, #120]",
++            "vldr d3, [{x}, #88]",
++            "vldr d10, [{w}, #80]",
++            "vldr d14, [{w}, #112]",
++            "vldr d4, [{x}, #96]",
++            "vmovl.s8 q5, d10",
++            "vldr d12, [{w}, #96]",
++            "vmovl.s8 q7, d14",
++            "vldr d2, [{x}, #80]",
++            "vmla.i16 q15, q7, d7[3]",
++            "vmla.i16 q11, q5, d3[1]",
++            "vldr d6, [{x}, #112]",
++            "vldr d0, [{x}, #64]",
++            "vldr d5, [{x}, #104]",
++            "vmla.i16 q11, q7, d3[3]",
++            "vldr d8, [{w}, #64]",
++            "vmla.i16 q10, q5, d2[1]",
++            "vmla.i16 q12, q5, d4[1]",
++            "vmla.i16 q12, q7, d4[3]",
++            "vmla.i16 q15, q5, d7[1]",
++            "vmla.i16 q10, q7, d2[3]",
++            "vmla.i16 q13, q7, d5[3]",
++            "vmla.i16 q8, q7, d0[3]",
++            "vmla.i16 q14, q7, d6[3]",
++            "vmovl.s8 q6, d12",
++            "vmovl.s8 q4, d8",
++            "vmla.i16 q13, q5, d5[1]",
++            "vmla.i16 q14, q6, d6[2]",
++            "vmla.i16 q12, q4, d4[0]",
++            "vmla.i16 q11, q4, d3[0]",
++            "vmla.i16 q13, q4, d5[0]",
++            "vldr d1, [{x}, #72]",
++            "vmla.i16 q10, q6, d2[2]",
++            "vmla.i16 q10, q4, d2[0]",
++            "vmla.i16 q8, q5, d0[1]",
++            "vmla.i16 q8, q4, d0[0]",
++            "vmla.i16 q8, q6, d0[2]",
++            "vmla.i16 q15, q4, d7[0]",
++            "vmla.i16 q13, q6, d5[2]",
++            "vmla.i16 q12, q6, d4[2]",
++            "vmla.i16 q11, q6, d3[2]",
++            "vmla.i16 q14, q5, d6[1]",
++            "vmla.i16 q14, q4, d6[0]",
++            "vmla.i16 q15, q6, d7[2]",
++            "vmla.i16 q9, q6, d1[2]",
++            "vmla.i16 q9, q7, d1[3]",
++            "vmla.i16 q9, q4, d1[0]",
++            "vmla.i16 q9, q5, d1[1]",
++            "vldr d7, [{x}, #184]",
++            "vldr d3, [{x}, #152]",
++            "vldr d10, [{w}, #24]",
++            "vldr d14, [{w}, #56]",
++            "vldr d4, [{x}, #160]",
++            "vmovl.s8 q5, d10",
++            "vldr d12, [{w}, #40]",
++            "vmovl.s8 q7, d14",
++            "vldr d2, [{x}, #144]",
++            "vmla.i16 q15, q7, d7[3]",
++            "vmla.i16 q11, q5, d3[1]",
++            "vldr d6, [{x}, #176]",
++            "vldr d0, [{x}, #128]",
++            "vldr d5, [{x}, #168]",
++            "vmla.i16 q11, q7, d3[3]",
++            "vldr d8, [{w}, #8]",
++            "vmla.i16 q10, q5, d2[1]",
++            "vmla.i16 q12, q5, d4[1]",
++            "vmla.i16 q12, q7, d4[3]",
++            "vmla.i16 q15, q5, d7[1]",
++            "vmla.i16 q10, q7, d2[3]",
++            "vmla.i16 q13, q7, d5[3]",
++            "vmla.i16 q8, q7, d0[3]",
++            "vmla.i16 q14, q7, d6[3]",
++            "vmovl.s8 q6, d12",
++            "vmovl.s8 q4, d8",
++            "vmla.i16 q13, q5, d5[1]",
++            "vmla.i16 q14, q6, d6[2]",
++            "vmla.i16 q12, q4, d4[0]",
++            "vmla.i16 q11, q4, d3[0]",
++            "vmla.i16 q13, q4, d5[0]",
++            "vldr d1, [{x}, #136]",
++            "vmla.i16 q10, q6, d2[2]",
++            "vmla.i16 q10, q4, d2[0]",
++            "vmla.i16 q8, q5, d0[1]",
++            "vmla.i16 q8, q4, d0[0]",
++            "vmla.i16 q8, q6, d0[2]",
++            "vmla.i16 q15, q4, d7[0]",
++            "vmla.i16 q13, q6, d5[2]",
++            "vmla.i16 q12, q6, d4[2]",
++            "vmla.i16 q11, q6, d3[2]",
++            "vmla.i16 q14, q5, d6[1]",
++            "vmla.i16 q14, q4, d6[0]",
++            "vmla.i16 q15, q6, d7[2]",
++            "vmla.i16 q9, q6, d1[2]",
++            "vmla.i16 q9, q7, d1[3]",
++            "vmla.i16 q9, q4, d1[0]",
++            "vmla.i16 q9, q5, d1[1]",
++            "vldr d7, [{x}, #248]",
++            "vldr d3, [{x}, #216]",
++            "vldr d10, [{w}, #88]",
++            "vldr d14, [{w}, #120]",
++            "vldr d4, [{x}, #224]",
++            "vmovl.s8 q5, d10",
++            "vldr d12, [{w}, #104]",
++            "vmovl.s8 q7, d14",
++            "vldr d2, [{x}, #208]",
++            "vmla.i16 q15, q7, d7[3]",
++            "vmla.i16 q11, q5, d3[1]",
++            "vldr d6, [{x}, #240]",
++            "vldr d0, [{x}, #192]",
++            "vldr d5, [{x}, #232]",
++            "vmla.i16 q11, q7, d3[3]",
++            "vldr d8, [{w}, #72]",
++            "vmla.i16 q10, q5, d2[1]",
++            "vmla.i16 q12, q5, d4[1]",
++            "vmla.i16 q12, q7, d4[3]",
++            "vmla.i16 q15, q5, d7[1]",
++            "vmla.i16 q10, q7, d2[3]",
++            "vmla.i16 q13, q7, d5[3]",
++            "vmla.i16 q8, q7, d0[3]",
++            "vmla.i16 q14, q7, d6[3]",
++            "vmovl.s8 q6, d12",
++            "vmovl.s8 q4, d8",
++            "vmla.i16 q13, q5, d5[1]",
++            "vmla.i16 q14, q6, d6[2]",
++            "vmla.i16 q12, q4, d4[0]",
++            "vmla.i16 q11, q4, d3[0]",
++            "vmla.i16 q13, q4, d5[0]",
++            "vldr d1, [{x}, #200]",
++            "vmla.i16 q10, q6, d2[2]",
++            "vmla.i16 q10, q4, d2[0]",
++            "vmla.i16 q8, q5, d0[1]",
++            "vmla.i16 q8, q4, d0[0]",
++            "vmla.i16 q8, q6, d0[2]",
++            "vmla.i16 q15, q4, d7[0]",
++            "vmla.i16 q13, q6, d5[2]",
++            "vmla.i16 q12, q6, d4[2]",
++            "vmla.i16 q11, q6, d3[2]",
++            "vmla.i16 q14, q5, d6[1]",
++            "vmla.i16 q14, q4, d6[0]",
++            "vmla.i16 q15, q6, d7[2]",
++            "vmla.i16 q9, q6, d1[2]",
++            "vmla.i16 q9, q7, d1[3]",
++            "vmla.i16 q9, q4, d1[0]",
++            "vmla.i16 q9, q5, d1[1]",
++            "vldr d7, [{x}, #312]",
++            "vldr d3, [{x}, #280]",
++            "vldr d10, [{w}, #144]",
++            "vldr d14, [{w}, #176]",
++            "vldr d4, [{x}, #288]",
++            "vmovl.s8 q5, d10",
++            "vldr d12, [{w}, #160]",
++            "vmovl.s8 q7, d14",
++            "vldr d2, [{x}, #272]",
++            "vmla.i16 q15, q7, d7[3]",
++            "vmla.i16 q11, q5, d3[1]",
++            "vldr d6, [{x}, #304]",
++            "vldr d0, [{x}, #256]",
++            "vldr d5, [{x}, #296]",
++            "vmla.i16 q11, q7, d3[3]",
++            "vldr d8, [{w}, #128]",
++            "vmla.i16 q10, q5, d2[1]",
++            "vmla.i16 q12, q5, d4[1]",
++            "vmla.i16 q12, q7, d4[3]",
++            "vmla.i16 q15, q5, d7[1]",
++            "vmla.i16 q10, q7, d2[3]",
++            "vmla.i16 q13, q7, d5[3]",
++            "vmla.i16 q8, q7, d0[3]",
++            "vmla.i16 q14, q7, d6[3]",
++            "vmovl.s8 q6, d12",
++            "vmovl.s8 q4, d8",
++            "vmla.i16 q13, q5, d5[1]",
++            "vmla.i16 q14, q6, d6[2]",
++            "vmla.i16 q12, q4, d4[0]",
++            "vmla.i16 q11, q4, d3[0]",
++            "vmla.i16 q13, q4, d5[0]",
++            "vldr d1, [{x}, #264]",
++            "vmla.i16 q10, q6, d2[2]",
++            "vmla.i16 q10, q4, d2[0]",
++            "vmla.i16 q8, q5, d0[1]",
++            "vmla.i16 q8, q4, d0[0]",
++            "vmla.i16 q8, q6, d0[2]",
++            "vmla.i16 q15, q4, d7[0]",
++            "vmla.i16 q13, q6, d5[2]",
++            "vmla.i16 q12, q6, d4[2]",
++            "vmla.i16 q11, q6, d3[2]",
++            "vmla.i16 q14, q5, d6[1]",
++            "vmla.i16 q14, q4, d6[0]",
++            "vmla.i16 q15, q6, d7[2]",
++            "vmla.i16 q9, q6, d1[2]",
++            "vmla.i16 q9, q7, d1[3]",
++            "vmla.i16 q9, q4, d1[0]",
++            "vmla.i16 q9, q5, d1[1]",
++            "vldr d7, [{x}, #376]",
++            "vldr d3, [{x}, #344]",
++            "vldr d10, [{w}, #208]",
++            "vldr d14, [{w}, #240]",
++            "vldr d4, [{x}, #352]",
++            "vmovl.s8 q5, d10",
++            "vldr d12, [{w}, #224]",
++            "vmovl.s8 q7, d14",
++            "vldr d2, [{x}, #336]",
++            "vmla.i16 q15, q7, d7[3]",
++            "vmla.i16 q11, q5, d3[1]",
++            "vldr d6, [{x}, #368]",
++            "vldr d0, [{x}, #320]",
++            "vldr d5, [{x}, #360]",
++            "vmla.i16 q11, q7, d3[3]",
++            "vldr d8, [{w}, #192]",
++            "vmla.i16 q10, q5, d2[1]",
++            "vmla.i16 q12, q5, d4[1]",
++            "vmla.i16 q12, q7, d4[3]",
++            "vmla.i16 q15, q5, d7[1]",
++            "vmla.i16 q10, q7, d2[3]",
++            "vmla.i16 q13, q7, d5[3]",
++            "vmla.i16 q8, q7, d0[3]",
++            "vmla.i16 q14, q7, d6[3]",
++            "vmovl.s8 q6, d12",
++            "vmovl.s8 q4, d8",
++            "vmla.i16 q13, q5, d5[1]",
++            "vmla.i16 q14, q6, d6[2]",
++            "vmla.i16 q12, q4, d4[0]",
++            "vmla.i16 q11, q4, d3[0]",
++            "vmla.i16 q13, q4, d5[0]",
++            "vldr d1, [{x}, #328]",
++            "vmla.i16 q10, q6, d2[2]",
++            "vmla.i16 q10, q4, d2[0]",
++            "vmla.i16 q8, q5, d0[1]",
++            "vmla.i16 q8, q4, d0[0]",
++            "vmla.i16 q8, q6, d0[2]",
++            "vmla.i16 q15, q4, d7[0]",
++            "vmla.i16 q13, q6, d5[2]",
++            "vmla.i16 q12, q6, d4[2]",
++            "vmla.i16 q11, q6, d3[2]",
++            "vmla.i16 q14, q5, d6[1]",
++            "vmla.i16 q14, q4, d6[0]",
++            "vmla.i16 q15, q6, d7[2]",
++            "vmla.i16 q9, q6, d1[2]",
++            "vmla.i16 q9, q7, d1[3]",
++            "vmla.i16 q9, q4, d1[0]",
++            "vmla.i16 q9, q5, d1[1]",
++            "vldr d7, [{x}, #440]",
++            "vldr d3, [{x}, #408]",
++            "vldr d10, [{w}, #152]",
++            "vldr d14, [{w}, #184]",
++            "vldr d4, [{x}, #416]",
++            "vmovl.s8 q5, d10",
++            "vldr d12, [{w}, #168]",
++            "vmovl.s8 q7, d14",
++            "vldr d2, [{x}, #400]",
++            "vmla.i16 q15, q7, d7[3]",
++            "vmla.i16 q11, q5, d3[1]",
++            "vldr d6, [{x}, #432]",
++            "vldr d0, [{x}, #384]",
++            "vldr d5, [{x}, #424]",
++            "vmla.i16 q11, q7, d3[3]",
++            "vldr d8, [{w}, #136]",
++            "vmla.i16 q10, q5, d2[1]",
++            "vmla.i16 q12, q5, d4[1]",
++            "vmla.i16 q12, q7, d4[3]",
++            "vmla.i16 q15, q5, d7[1]",
++            "vmla.i16 q10, q7, d2[3]",
++            "vmla.i16 q13, q7, d5[3]",
++            "vmla.i16 q8, q7, d0[3]",
++            "vmla.i16 q14, q7, d6[3]",
++            "vmovl.s8 q6, d12",
++            "vmovl.s8 q4, d8",
++            "vmla.i16 q13, q5, d5[1]",
++            "vmla.i16 q14, q6, d6[2]",
++            "vmla.i16 q12, q4, d4[0]",
++            "vmla.i16 q11, q4, d3[0]",
++            "vmla.i16 q13, q4, d5[0]",
++            "vldr d1, [{x}, #392]",
++            "vmla.i16 q10, q6, d2[2]",
++            "vmla.i16 q10, q4, d2[0]",
++            "vmla.i16 q8, q5, d0[1]",
++            "vmla.i16 q8, q4, d0[0]",
++            "vmla.i16 q8, q6, d0[2]",
++            "vmla.i16 q15, q4, d7[0]",
++            "vmla.i16 q13, q6, d5[2]",
++            "vmla.i16 q12, q6, d4[2]",
++            "vmla.i16 q11, q6, d3[2]",
++            "vmla.i16 q14, q5, d6[1]",
++            "vmla.i16 q14, q4, d6[0]",
++            "vmla.i16 q15, q6, d7[2]",
++            "vmla.i16 q9, q6, d1[2]",
++            "vmla.i16 q9, q7, d1[3]",
++            "vmla.i16 q9, q4, d1[0]",
++            "vmla.i16 q9, q5, d1[1]",
++            "vldr d7, [{x}, #504]",
++            "vldr d3, [{x}, #472]",
++            "vldr d10, [{w}, #216]",
++            "vldr d14, [{w}, #248]",
++            "vldr d4, [{x}, #480]",
++            "vmovl.s8 q5, d10",
++            "vldr d12, [{w}, #232]",
++            "vmovl.s8 q7, d14",
++            "vldr d2, [{x}, #464]",
++            "vmla.i16 q15, q7, d7[3]",
++            "vmla.i16 q11, q5, d3[1]",
++            "vldr d6, [{x}, #496]",
++            "vldr d0, [{x}, #448]",
++            "vldr d5, [{x}, #488]",
++            "vmla.i16 q11, q7, d3[3]",
++            "vldr d8, [{w}, #200]",
++            "vmla.i16 q10, q5, d2[1]",
++            "vmla.i16 q12, q5, d4[1]",
++            "vmla.i16 q12, q7, d4[3]",
++            "vmla.i16 q15, q5, d7[1]",
++            "vmla.i16 q10, q7, d2[3]",
++            "vmla.i16 q13, q7, d5[3]",
++            "vmla.i16 q8, q7, d0[3]",
++            "vmla.i16 q14, q7, d6[3]",
++            "vmovl.s8 q6, d12",
++            "vmovl.s8 q4, d8",
++            "vmla.i16 q13, q5, d5[1]",
++            "vmla.i16 q14, q6, d6[2]",
++            "vmla.i16 q12, q4, d4[0]",
++            "vmla.i16 q11, q4, d3[0]",
++            "vmla.i16 q13, q4, d5[0]",
++            "vldr d1, [{x}, #456]",
++            "vmla.i16 q10, q6, d2[2]",
++            "vmla.i16 q10, q4, d2[0]",
++            "vmla.i16 q8, q5, d0[1]",
++            "vmla.i16 q8, q4, d0[0]",
++            "vmla.i16 q8, q6, d0[2]",
++            "vmla.i16 q15, q4, d7[0]",
++            "vmla.i16 q13, q6, d5[2]",
++            "vmla.i16 q12, q6, d4[2]",
++            "vmla.i16 q11, q6, d3[2]",
++            "vmla.i16 q14, q5, d6[1]",
++            "vmla.i16 q14, q4, d6[0]",
++            "vmla.i16 q15, q6, d7[2]",
++            "vmla.i16 q9, q6, d1[2]",
++            "vmla.i16 q9, q7, d1[3]",
++            "vmla.i16 q9, q4, d1[0]",
++            "vmla.i16 q9, q5, d1[1]",
++            "vstmia {sums}, {{d16-d31}}",
++            "vldmia {scales}!, {{d0-d7}}",
++            "vldr d8, [{rows}, #0]",
++            "vldr d9, [{rows}, #32]",
++            "vldr d24, [{sums}, #16]",
++            "vldr d29, [{y}, #40]",
++            "vldr d26, [{sums}, #24]",
++            "vmovl.s16 q12, d24",
++            "vldr d20, [{y}, #0]",
++            "vmovl.s16 q13, d26",
++            "vldr d31, [{y}, #56]",
++            "vldr d16, [{sums}, #0]",
++            "vcvt.f32.s32 q13, q13",
++            "vldr d18, [{sums}, #8]",
++            "vcvt.f32.s32 q12, q12",
++            "vmovl.s16 q8, d16",
++            "vmul.f32 q13, q13, d8[1]",
++            "vcvt.f32.s32 q8, q8",
++            "vmovl.s16 q9, d18",
++            "vmul.f32 q12, q12, d8[1]",
++            "vldr d22, [{y}, #16]",
++            "vldr d28, [{y}, #32]",
++            "vldr d21, [{y}, #8]",
++            "vmla.f32 q14, q12, q0",
++            "vmul.f32 q8, q8, d8[0]",
++            "vcvt.f32.s32 q9, q9",
++            "vldr d23, [{y}, #24]",
++            "vmla.f32 q14, q2, d9[1]",
++            "vmla.f32 q10, q8, q0",
++            "vmul.f32 q9, q9, d8[0]",
++            "vldr d30, [{y}, #48]",
++            "vmla.f32 q15, q13, q1",
++            "vmla.f32 q10, q2, d9[0]",
++            "vmla.f32 q11, q9, q1",
++            "vmla.f32 q15, q3, d9[1]",
++            "vstr d29, [{y}, #40]",
++            "vmla.f32 q11, q3, d9[0]",
++            "vstr d20, [{y}, #0]",
++            "vstr d28, [{y}, #32]",
++            "vstr d21, [{y}, #8]",
++            "vstr d30, [{y}, #48]",
++            "vstr d31, [{y}, #56]",
++            "vstr d22, [{y}, #16]",
++            "vstr d23, [{y}, #24]",
++            "vldr d8, [{rows}, #8]",
++            "vldr d9, [{rows}, #40]",
++            "vldr d24, [{sums}, #48]",
++            "vldr d29, [{y}, #104]",
++            "vldr d26, [{sums}, #56]",
++            "vmovl.s16 q12, d24",
++            "vldr d20, [{y}, #64]",
++            "vmovl.s16 q13, d26",
++            "vldr d31, [{y}, #120]",
++            "vldr d16, [{sums}, #32]",
++            "vcvt.f32.s32 q13, q13",
++            "vldr d18, [{sums}, #40]",
++            "vcvt.f32.s32 q12, q12",
++            "vmovl.s16 q8, d16",
++            "vmul.f32 q13, q13, d8[1]",
++            "vcvt.f32.s32 q8, q8",
++            "vmovl.s16 q9, d18",
++            "vmul.f32 q12, q12, d8[1]",
++            "vldr d22, [{y}, #80]",
++            "vldr d28, [{y}, #96]",
++            "vldr d21, [{y}, #72]",
++            "vmla.f32 q14, q12, q0",
++            "vmul.f32 q8, q8, d8[0]",
++            "vcvt.f32.s32 q9, q9",
++            "vldr d23, [{y}, #88]",
++            "vmla.f32 q14, q2, d9[1]",
++            "vmla.f32 q10, q8, q0",
++            "vmul.f32 q9, q9, d8[0]",
++            "vldr d30, [{y}, #112]",
++            "vmla.f32 q15, q13, q1",
++            "vmla.f32 q10, q2, d9[0]",
++            "vmla.f32 q11, q9, q1",
++            "vmla.f32 q15, q3, d9[1]",
++            "vstr d29, [{y}, #104]",
++            "vmla.f32 q11, q3, d9[0]",
++            "vstr d20, [{y}, #64]",
++            "vstr d28, [{y}, #96]",
++            "vstr d21, [{y}, #72]",
++            "vstr d30, [{y}, #112]",
++            "vstr d31, [{y}, #120]",
++            "vstr d22, [{y}, #80]",
++            "vstr d23, [{y}, #88]",
++            "vldr d8, [{rows}, #16]",
++            "vldr d9, [{rows}, #48]",
++            "vldr d24, [{sums}, #80]",
++            "vldr d29, [{y}, #168]",
++            "vldr d26, [{sums}, #88]",
++            "vmovl.s16 q12, d24",
++            "vldr d20, [{y}, #128]",
++            "vmovl.s16 q13, d26",
++            "vldr d31, [{y}, #184]",
++            "vldr d16, [{sums}, #64]",
++            "vcvt.f32.s32 q13, q13",
++            "vldr d18, [{sums}, #72]",
++            "vcvt.f32.s32 q12, q12",
++            "vmovl.s16 q8, d16",
++            "vmul.f32 q13, q13, d8[1]",
++            "vcvt.f32.s32 q8, q8",
++            "vmovl.s16 q9, d18",
++            "vmul.f32 q12, q12, d8[1]",
++            "vldr d22, [{y}, #144]",
++            "vldr d28, [{y}, #160]",
++            "vldr d21, [{y}, #136]",
++            "vmla.f32 q14, q12, q0",
++            "vmul.f32 q8, q8, d8[0]",
++            "vcvt.f32.s32 q9, q9",
++            "vldr d23, [{y}, #152]",
++            "vmla.f32 q14, q2, d9[1]",
++            "vmla.f32 q10, q8, q0",
++            "vmul.f32 q9, q9, d8[0]",
++            "vldr d30, [{y}, #176]",
++            "vmla.f32 q15, q13, q1",
++            "vmla.f32 q10, q2, d9[0]",
++            "vmla.f32 q11, q9, q1",
++            "vmla.f32 q15, q3, d9[1]",
++            "vstr d29, [{y}, #168]",
++            "vmla.f32 q11, q3, d9[0]",
++            "vstr d20, [{y}, #128]",
++            "vstr d28, [{y}, #160]",
++            "vstr d21, [{y}, #136]",
++            "vstr d30, [{y}, #176]",
++            "vstr d31, [{y}, #184]",
++            "vstr d22, [{y}, #144]",
++            "vstr d23, [{y}, #152]",
++            "vldr d8, [{rows}, #24]",
++            "vldr d9, [{rows}, #56]",
++            "vldr d24, [{sums}, #112]",
++            "vldr d29, [{y}, #232]",
++            "vldr d26, [{sums}, #120]",
++            "vmovl.s16 q12, d24",
++            "vldr d20, [{y}, #192]",
++            "vmovl.s16 q13, d26",
++            "vldr d31, [{y}, #248]",
++            "vldr d16, [{sums}, #96]",
++            "vcvt.f32.s32 q13, q13",
++            "vldr d18, [{sums}, #104]",
++            "vcvt.f32.s32 q12, q12",
++            "vmovl.s16 q8, d16",
++            "vmul.f32 q13, q13, d8[1]",
++            "vcvt.f32.s32 q8, q8",
++            "vmovl.s16 q9, d18",
++            "vmul.f32 q12, q12, d8[1]",
++            "vldr d22, [{y}, #208]",
++            "vldr d28, [{y}, #224]",
++            "vldr d21, [{y}, #200]",
++            "vmla.f32 q14, q12, q0",
++            "vmul.f32 q8, q8, d8[0]",
++            "vcvt.f32.s32 q9, q9",
++            "vldr d23, [{y}, #216]",
++            "vmla.f32 q14, q2, d9[1]",
++            "vmla.f32 q10, q8, q0",
++            "vmul.f32 q9, q9, d8[0]",
++            "vldr d30, [{y}, #240]",
++            "vmla.f32 q15, q13, q1",
++            "vmla.f32 q10, q2, d9[0]",
++            "vmla.f32 q11, q9, q1",
++            "vmla.f32 q15, q3, d9[1]",
++            "vstr d29, [{y}, #232]",
++            "vmla.f32 q11, q3, d9[0]",
++            "vstr d20, [{y}, #192]",
++            "vstr d28, [{y}, #224]",
++            "vstr d21, [{y}, #200]",
++            "vstr d30, [{y}, #240]",
++            "vstr d31, [{y}, #248]",
++            "vstr d22, [{y}, #208]",
++            "vstr d23, [{y}, #216]",
++            "subs {n}, {n}, #1",
++            "add.w {x}, {x}, #512",
++            "add.w {w}, {w}, #256",
++            "add.w {rows}, {rows}, #64",
++            "bne.w 2b",
++            x = inout(reg) x => _, w = inout(reg) w => _, scales = inout(reg) scales => _, rows = inout(reg) rows => _,
++            n = inout(reg) n => _, y = in(reg) y, sums = in(reg) sums.as_mut_ptr(),
++            out("q0") _, out("q1") _, out("q2") _, out("q3") _, out("q4") _, out("q5") _, out("q6") _, out("q7") _, out("q8") _, out("q9") _, out("q10") _, out("q11") _, out("q12") _, out("q13") _, out("q14") _, out("q15") _,
++            options(nostack),
++        );
++    }
++}
+diff --git a/crates/core/src/ops.rs b/crates/core/src/ops.rs
+index 75e3008..6993e0e 100644
+--- a/crates/core/src/ops.rs
++++ b/crates/core/src/ops.rs
+@@ -13,6 +13,16 @@ pub fn layer_norm(x: &mut [f32], weight: &[f32], bias: &[f32]) {
+     } else {
+         x
+     };
++    #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++    let x = if width.is_multiple_of(4) {
++        let mut quads = x.chunks_exact_mut(4 * width);
++        for rows in &mut quads {
++            crate::neon::layer_norm4(rows, weight, bias);
++        }
++        quads.into_remainder()
++    } else {
++        x
++    };
+     for row in x.chunks_exact_mut(width) {
+         let mean = row.iter().sum::<f32>() / width as f32;
+         let variance = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / width as f32;
+@@ -90,12 +100,22 @@ pub fn gelu(x: &mut [f32]) {
+         }
+         lanes.into_remainder()
+     };
++    #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++    let x = {
++        let done = crate::neon::gelu(x);
++        &mut x[done..]
++    };
+     for v in x {
+         *v = 0.5 * *v * (1.0 + fastmath::erf(*v * std::f32::consts::FRAC_1_SQRT_2));
+     }
+ }
+ 
+ pub fn silu(x: &mut [f32]) {
++    #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++    let x = {
++        let done = unsafe { crate::neon::gated(x.as_ptr(), x.as_ptr(), x.as_mut_ptr(), x.len()) };
++        &mut x[done..]
++    };
+     for v in x {
+         *v /= 1.0 + fastmath::exp(-*v);
+     }
+@@ -106,6 +126,11 @@ pub fn glu(x: &[f32], rows: usize, width: usize) -> Vec<f32> {
+     let mut y = vec![0f32; rows * width];
+     for (out, row) in y.chunks_exact_mut(width).zip(x.chunks_exact(2 * width)) {
+         let (a, b) = row.split_at(width);
++        #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++        let (out, a, b) = {
++            let done = unsafe { crate::neon::gated(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), width) };
++            (&mut out[done..], &a[done..], &b[done..])
++        };
+         for ((o, a), b) in out.iter_mut().zip(a).zip(b) {
+             *o = a / (1.0 + fastmath::exp(-b));
+         }
+@@ -114,17 +139,39 @@ pub fn glu(x: &[f32], rows: usize, width: usize) -> Vec<f32> {
+ }
+ 
+ pub fn add(x: &mut [f32], y: &[f32]) {
++    #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++    let (x, y) = {
++        let done = crate::neon::add_scaled(x, y, 1.0);
++        (&mut x[done..], &y[done..])
++    };
+     for (a, b) in x.iter_mut().zip(y) {
+         *a += b;
+     }
+ }
+ 
+ pub fn add_scaled(x: &mut [f32], y: &[f32], scale: f32) {
++    #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++    let (x, y) = {
++        let done = crate::neon::add_scaled(x, y, scale);
++        (&mut x[done..], &y[done..])
++    };
+     for (a, b) in x.iter_mut().zip(y) {
+         *a += scale * b;
+     }
+ }
+ 
++/// x += y · z, value by value.
++pub fn add_product(x: &mut [f32], y: &[f32], z: &[f32]) {
++    #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++    let (x, y, z) = {
++        let done = crate::neon::add_product(x, y, z);
++        (&mut x[done..], &y[done..], &z[done..])
++    };
++    for ((a, b), c) in x.iter_mut().zip(y).zip(z) {
++        *a += b * c;
++    }
++}
++
+ /// Eight partial sums, which the compiler turns into SIMD.
+ #[inline]
+ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+@@ -214,6 +261,14 @@ fn exp_sum(row: &mut [f32], scale: f32, store: bool) -> (f32, f32) {
+ #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+ fn exp_sum(row: &mut [f32], scale: f32, store: bool) -> (f32, f32) {
+     let top = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
++    #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++    if store {
++        let done = crate::neon::exp_below(row, top, scale);
++        for v in row[done..].iter_mut() {
++            *v = exp_negative((*v - top) * scale);
++        }
++        return (top, row.iter().fold(0.0, |total, e| total + e));
++    }
+     let mut total = 0.0;
+     for v in row.iter_mut() {
+         let e = exp_negative((*v - top) * scale);
+diff --git a/crates/core/src/rounded.rs b/crates/core/src/rounded.rs
+new file mode 100644
+index 0000000..0029827
+--- /dev/null
++++ b/crates/core/src/rounded.rs
+@@ -0,0 +1,121 @@
++//! Matrix products of Q4_1 weights with inputs rounded to 8 bits, a block of 32 inputs at a time, as `integer` makes them for
++//! chibi-llm, arranged for 32-bit NEON: with 8 taken from each 4-bit value a whole block's sum fits 16 bits, whose products
++//! NEON adds eight at a time where it adds four in float32. The weight is value * scale + minimum, so what was taken away
++//! goes to the minimum, which multiplies the inputs as they were, not rounded.
++//!
++//! The scalar code is the definition; the NEON code gives the same bits (tests::neon_gives_the_scalar_bits, on the device).
++use crate::weights::{BLOCK, Weights, half_at};
++
++/// Bytes of a Q4_1 block: the float16 scale and minimum, then 32 values of 4 bits.
++const Q4_BYTES: usize = 20;
++
++/// Whether `rows` takes a matrix; the others go through `linear::linear_rows`.
++pub fn takes(w: &Weights, inputs: usize, outputs: usize) -> bool {
++    matches!(w, Weights::Q4(_)) && inputs.is_multiple_of(BLOCK) && outputs.is_multiple_of(8)
++}
++
++/// x[rows, inputs] · w[outputs, inputs]ᵀ + bias, with the inputs rounded.
++pub fn rows(x: &[f32], raw: &[u8], bias: Option<&[f32]>, rows: usize, inputs: usize, outputs: usize) -> Vec<f32> {
++    assert!(x.len() >= rows * inputs && raw.len() >= outputs * inputs / BLOCK * Q4_BYTES);
++    assert!(inputs.is_multiple_of(BLOCK) && outputs.is_multiple_of(8));
++    let mut y = Vec::with_capacity(rows * outputs);
++    for _ in 0..rows {
++        match bias {
++            Some(b) => y.extend_from_slice(&b[..outputs]),
++            None => y.resize(y.len() + outputs, 0.0),
++        }
++    }
++    #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++    crate::neon::add_rounded(x, raw, rows, inputs, outputs, &mut y);
++    #[cfg(not(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4")))]
++    add_scalar(x, raw, rows, inputs, outputs, &mut y);
++    y
++}
++
++#[cfg_attr(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"), allow(dead_code))]
++fn add_scalar(x: &[f32], raw: &[u8], rows: usize, inputs: usize, outputs: usize, y: &mut [f32]) {
++    let blocks = inputs / BLOCK;
++    for r in 0..rows {
++        let rounded: Vec<([i32; BLOCK], f32, f32)> = (0..blocks).map(|b| round(&x[r * inputs + b * BLOCK..][..BLOCK])).collect();
++        for o in 0..outputs {
++            let y = &mut y[r * outputs + o];
++            for (b, (values, scale, sum)) in rounded.iter().enumerate() {
++                let block = &raw[(o * blocks + b) * Q4_BYTES..][..Q4_BYTES];
++                let (d, m) = (half_at(block, 0), half_at(block, 2));
++                let p: i32 = (0..BLOCK).map(|i| values[i] * (i32::from((block[4 + i % 16] >> (i / 16 * 4)) & 15) - 8)).sum();
++                *y += p as f32 * scale * d;
++                *y += (m + d * 8.0) * sum;
++            }
++        }
++    }
++}
++
++/// A block's values rounded to value / scale, that scale (the largest magnitude / 127), and the sum of the values as they
++/// were, added in four lanes and then (0 + 1) + (2 + 3).
++#[cfg_attr(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"), allow(dead_code))]
++fn round(block: &[f32]) -> ([i32; BLOCK], f32, f32) {
++    let largest = block.iter().fold(0f32, |m, v| m.max(v.abs()));
++    let inverse = if largest > 0.0 { 127.0 / largest } else { 0.0 };
++    let mut lanes = [block[0], block[1], block[2], block[3]];
++    for four in block[4..].chunks_exact(4) {
++        for (lane, v) in lanes.iter_mut().zip(four) {
++            *lane += v;
++        }
++    }
++    (std::array::from_fn(|i| (block[i] * inverse).round_ties_even() as i32), largest * (1.0 / 127.0),
++     (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn case(rows: usize, inputs: usize, outputs: usize) -> (Vec<f32>, Vec<u8>) {
++        let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ (rows * 31 + inputs * 7 + outputs) as u64;
++        let mut next = move || {
++            state ^= state << 13;
++            state ^= state >> 7;
++            state ^= state << 17;
++            (state >> 40) as u32
++        };
++        // The second block of every row is all zeros, and the third all of one sign and size, the largest sums there are.
++        let x = (0..rows * inputs).map(|i| match i % inputs / BLOCK {
++            1 => 0.0,
++            2 => 3.0,
++            _ => next() as f32 / (1u32 << 23) as f32 - 1.0,
++        }).collect();
++        let raw = (0..outputs * inputs / BLOCK).flat_map(|b| {
++            let mut block = [0u8; Q4_BYTES];
++            block[..2].copy_from_slice(&[0x2400u16, 0x1e55, 0x0123][b % 3].to_le_bytes());
++            block[2..4].copy_from_slice(&[0xb400u16, 0x3155, 0x8001][b % 3].to_le_bytes());
++            for v in &mut block[4..] {
++                *v = match b % 5 { 0 => 0x00, 1 => 0xff, _ => next() as u8 };
++            }
++            block
++        }).collect();
++        (x, raw)
++    }
++
++    #[test]
++    fn neon_gives_the_scalar_bits() {
++        for (rows, inputs, outputs) in [(1, 96, 8), (16, 1024, 256), (13, 256, 24), (8, 2432, 16), (38, 1152, 128)] {
++            let (x, raw) = case(rows, inputs, outputs);
++            let bias: Vec<f32> = (0..outputs).map(|o| o as f32 * 0.5 - 3.0).collect();
++            let got = super::rows(&x, &raw, Some(&bias), rows, inputs, outputs);
++            let mut want: Vec<f32> = (0..rows).flat_map(|_| bias.clone()).collect();
++            add_scalar(&x, &raw, rows, inputs, outputs, &mut want);
++            assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{rows} x {inputs} -> {outputs}");
++        }
++    }
++
++    #[test]
++    fn rounding_stays_close_to_the_float_product() {
++        let (rows, inputs, outputs) = (3, 256, 16);
++        let (x, raw) = case(rows, inputs, outputs);
++        let got = super::rows(&x, &raw, None, rows, inputs, outputs);
++        let want = crate::linear::linear_rows(&x, &Weights::Q4(&raw), None, rows, inputs, outputs);
++        // Each input is off by at most half of largest / 127, and each weight's part that sees it is at most 8 scales.
++        let bound = inputs as f32 * 3.0 / 254.0 * 8.0 * 0.015625;
++        assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < bound), "{got:?} against {want:?}");
++    }
++}
+diff --git a/tools/neon_kernel.py b/tools/neon_kernel.py
+new file mode 100644
+index 0000000..abd13c7
+--- /dev/null
++++ b/tools/neon_kernel.py
+@@ -0,0 +1,170 @@
++"""Writes crates/core/src/neon_kernel.rs: the inner loops of neon.rs and rounded.rs.
++
++  python3 tools/neon_kernel.py > crates/core/src/neon_kernel.rs
++
++On the Cortex-A53 in 32-bit state a q multiply-add and a 64-bit vldr take a cycle each and never issue together, and some
++neighbours cost up to four cycles more. The orders below were found by timing about 5,000 orders of each kernel on a 1.3 GHz
++MT8163 (Echo Show 5, 2026-12-22): 21.2 cycles an input for six rows, where 19 is the count of the instructions, and 15.7 for
++four, where it is 14. The order written by hand from single instructions' timings took 26.6 and 19.3. The integer products
++of `rounded8` take 48 cycles for 4 inputs, 8 rows and 8 outputs, one an instruction, and its scaling 42 for two rows.
++"""
++import re
++
++UNROLL = 4
++
++# One input's step. "r+h" multiplies row r by half h of w; "xK" and "wK" load 64-bit part K of x or w for the products that
++# follow, or for the next step where those of this step stand before it.
++ORDER = {
++    6: "0+0 x1 x2 1+0 2+0 w2 w3 3+0 4+0 5+0 w0 0+1 1+1 5+1 x0 3+1 4+1 2+1 w1",
++    4: "0+0 1+0 w2 2+0 3+0 w0 0+1 1+1 x0 w1 2+1 3+1 x1 w3",
++}
++
++
++def product(rows, r, h):
++    return f"vmla.f32 q{16 - 2 * rows + 2 * r + h}, q{2 + h}, d{r // 2}[{r % 2}]"
++
++
++def step(rows, i):
++    order = ORDER[rows].split()
++    assert sorted(o for o in order if "+" in o) == [f"{r}+{h}" for r in range(rows) for h in (0, 1)]
++    for at, o in enumerate(order):
++        if "+" in o:
++            yield product(rows, *map(int, o.split("+")))
++            continue
++        part = int(o[1])
++        users = [f"{r}+{h}" for r in range(rows) for h in (0, 1) if (r // 2 if o[0] == "x" else h) == (part if o[0] == "x" else part // 2)]
++        after = {order.index(u) > at for u in users}
++        assert len(after) == 1, f"{o} stands among its users"
++        t = i if after.pop() else i + 1
++        yield f"vldr d{part}, [{{x}}, #{4 * rows * t + 8 * part}]" if o[0] == "x" else f"vldr d{4 + part}, [{{w}}, #{32 * t + 8 * part}]"
++
++
++def kernel(rows):
++    first = 16 - 2 * rows
++    # One instruction moves at most 16 d registers.
++    parts = [f"d{2 * first}-d23", "d24-d31"] if rows == 6 else ["d16-d31"]
++    x = f"d0-d{rows // 2 - 1}"
++    lines = [f"vldmia {{acc}}!, {{{{{p}}}}}" for p in parts]
++    lines += [f"sub {{acc}}, {{acc}}, #{32 * rows}", "subs {n}, {n}, #5", "blo 3f", f"vldmia {{x}}, {{{{{x}}}}}", "vldmia {w}, {{d4-d7}}",
++              ".p2align 3", "2:"]
++    lines += [l for i in range(UNROLL) for l in step(rows, i)]
++    lines += ["subs.w {n}, {n}, #4", f"add.w {{x}}, {{x}}, #{4 * rows * UNROLL}", f"add.w {{w}}, {{w}}, #{32 * UNROLL}", "bhs.w 2b", "3:",
++              "adds {n}, {n}, #5", "beq 5f", "4:", f"vldmia {{x}}!, {{{{{x}}}}}", "vldmia {w}!, {{d4-d7}}"]
++    lines += [product(rows, r, h) for h in (0, 1) for r in range(rows)]
++    lines += ["subs {n}, {n}, #1", "bne 4b", "5:"] + [f"vstmia {{acc}}!, {{{{{p}}}}}" for p in parts]
++    clobbers = " ".join(f'out("q{q}") _,' for q in [0, 1, 2, 3] + list(range(first, 16)))
++    body = "\n".join(f'            "{l}",' for l in lines)
++    return f"""/// acc[{rows}][8] += x[n][{rows}] . w[n][8], added in the inputs' order. The loop holds what it needs of the next step, so it stops
++/// while an input remains and never reads past either array.
++#[inline(never)]
++pub unsafe fn kernel{rows}(x: *const f32, w: *const f32, n: usize, acc: *mut f32) {{
++    unsafe {{
++        asm!(
++{body}
++            x = inout(reg) x => _, w = inout(reg) w => _, n = inout(reg) n => _, acc = inout(reg) acc => _,
++            {clobbers}
++            options(nostack),
++        );
++    }}
++}}"""
++
++
++# Four inputs of `rounded8`. "xR" loads row R's four, "wI" input I's eight weights and "sI" widens them; "R+I" multiplies.
++GROUP = ("x7 x3 w1 w3 x4 s1 w2 s3 x2 7+3 3+1 x6 x0 x5 3+3 w0 2+1 4+1 4+3 7+1 2+3 5+3 0+3 6+3 "
++         "s2 s0 5+1 6+2 4+0 3+0 5+0 x1 2+2 2+0 0+1 0+0 0+2 7+0 5+2 4+2 3+2 6+1 6+0 7+2 1+2 1+3 1+0 1+1")
++
++# The scaling of two rows of `rounded8`.
++SCALING = """\
++vldr d24, [{sums}, #16]
++vldr d29, [{y}, #40]
++vldr d26, [{sums}, #24]
++vmovl.s16 q12, d24
++vldr d20, [{y}, #0]
++vmovl.s16 q13, d26
++vldr d31, [{y}, #56]
++vldr d16, [{sums}, #0]
++vcvt.f32.s32 q13, q13
++vldr d18, [{sums}, #8]
++vcvt.f32.s32 q12, q12
++vmovl.s16 q8, d16
++vmul.f32 q13, q13, d8[1]
++vcvt.f32.s32 q8, q8
++vmovl.s16 q9, d18
++vmul.f32 q12, q12, d8[1]
++vldr d22, [{y}, #16]
++vldr d28, [{y}, #32]
++vldr d21, [{y}, #8]
++vmla.f32 q14, q12, q0
++vmul.f32 q8, q8, d8[0]
++vcvt.f32.s32 q9, q9
++vldr d23, [{y}, #24]
++vmla.f32 q14, q2, d9[1]
++vmla.f32 q10, q8, q0
++vmul.f32 q9, q9, d8[0]
++vldr d30, [{y}, #48]
++vmla.f32 q15, q13, q1
++vmla.f32 q10, q2, d9[0]
++vmla.f32 q11, q9, q1
++vmla.f32 q15, q3, d9[1]
++vstr d29, [{y}, #40]
++vmla.f32 q11, q3, d9[0]
++vstr d20, [{y}, #0]
++vstr d28, [{y}, #32]
++vstr d21, [{y}, #8]
++vstr d30, [{y}, #48]
++vstr d31, [{y}, #56]
++vstr d22, [{y}, #16]
++vstr d23, [{y}, #24]
++"""
++
++
++def rounded():
++    lines = [".p2align 3", "2:"] + ["vmov.i32 q%d, #0" % q for q in range(8, 16)]
++    for g in range(8):
++        for o in GROUP.split():
++            if o[0] == "x":
++                lines.append("vldr d%s, [{x}, #%d]" % (o[1], 64 * g + 8 * int(o[1])))
++            elif o[0] == "w":
++                # The nibbles of inputs i and i + 8 stand together, those of 16 to 31 after those of 0 to 15.
++                i = 4 * g + int(o[1])
++                lines.append("vldr d%d, [{w}, #%d]" % (8 + 2 * int(o[1]), i // 16 * 128 + i % 8 * 16 + i % 16 // 8 * 8))
++            elif o[0] == "s":
++                lines.append("vmovl.s8 q%d, d%d" % (4 + int(o[1]), 8 + 2 * int(o[1])))
++            else:
++                r, i = map(int, o.split("+"))
++                lines.append("vmla.i16 q%d, q%d, d%d[%d]" % (8 + r, 4 + i, r, i))
++    lines += ["vstmia {sums}, {{d16-d31}}", "vldmia {scales}!, {{d0-d7}}"]
++    for k in range(4):
++        lines += ["vldr d8, [{rows}, #%d]" % (8 * k), "vldr d9, [{rows}, #%d]" % (32 + 8 * k)]
++        for l in SCALING.splitlines():
++            at = re.search(r"\[\{(sums|y)\}, #(\d+)\]", l)
++            if at:
++                l = l[:at.start()] + "[{%s}, #%d]" % (at[1], int(at[2]) + (32 if at[1] == "sums" else 64) * k)
++            lines.append(l)
++    lines += ["subs {n}, {n}, #1", "add.w {x}, {x}, #512", "add.w {w}, {w}, #256", "add.w {rows}, {rows}, #64", "bne.w 2b"]
++    body = "\n".join('            "%s",' % l for l in lines)
++    clobbers = " ".join('out("q%d") _,' % q for q in range(16))
++    return """/// y[8 rows][8] += the products of n blocks of 32 inputs: x[n][8 groups][8 rows][4 inputs], the nibbles less 8 of `split`
++/// w[n][256], scales[n] the 8 outputs' scales and then their minima, rows[n] the 8 rows' scales and then their sums.
++#[inline(never)]
++pub unsafe fn rounded8(x: *const i16, w: *const i8, scales: *const f32, rows: *const f32, n: usize, y: *mut f32) {
++    let mut sums = core::mem::MaybeUninit::<[i64; 16]>::uninit();
++    unsafe {
++        asm!(
++@BODY@
++            x = inout(reg) x => _, w = inout(reg) w => _, scales = inout(reg) scales => _, rows = inout(reg) rows => _,
++            n = inout(reg) n => _, y = in(reg) y, sums = in(reg) sums.as_mut_ptr(),
++            @CLOBBERS@
++            options(nostack),
++        );
++    }
++}""".replace("@BODY@", body).replace("@CLOBBERS@", clobbers)
++
++
++print("//! Written by tools/neon_kernel.py, which says why the instructions stand in this order.")
++print("use core::arch::asm;")
++for rows in (6, 4):
++    print()
++    print(kernel(rows))
++print()
++print(rounded())

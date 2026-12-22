@@ -1,0 +1,158 @@
+diff --git a/crates/asr/src/lib.rs b/crates/asr/src/lib.rs
+index 61ca3ec..4488c62 100644
+--- a/crates/asr/src/lib.rs
++++ b/crates/asr/src/lib.rs
+@@ -2,6 +2,7 @@ pub mod decoder;
+ pub mod fbank;
+ pub mod layout;
+ pub mod listen;
++pub mod live;
+ pub mod model;
+ pub mod recognize;
+ pub mod search;
+diff --git a/crates/asr/src/live.rs b/crates/asr/src/live.rs
+new file mode 100644
+index 0000000..c2e0c62
+--- /dev/null
++++ b/crates/asr/src/live.rs
+@@ -0,0 +1,60 @@
++//! The encoder and the kana CTC head over audio that never ends, such as a microphone's. `stream` counts RoPE's positions
++//! from the start of the utterance and wants its audio from there, so both grow for as long as it runs. Attention depends
++//! only on how far apart two positions are, so here the K of the past frames are turned back by a chunk after every chunk,
++//! once there are stream.left chunks of them: the positions, and all the memory, stay those of stream.left + 1 chunks.
++//!
++//! Up to the first turn the outputs are `stream`'s, bit for bit; after it they differ by float32 rounding.
++use chibi_core::ops::log_softmax;
++
++use crate::fbank::{HOP, WIN};
++use crate::model::{Model, rope_table, rotate};
++use crate::stream::LayerState;
++
++pub struct Live {
++    states: Vec<LayerState>,
++    table: (Vec<f32>, Vec<f32>),
++    /// The angles of a turn back by one chunk, for `rotate` at position 0.
++    back: (Vec<f32>, Vec<f32>),
++    /// The past frames whose K and V are held, and so the position of the next chunk's first frame.
++    past: usize,
++}
++
++impl Model<'_> {
++    /// Audio of which nothing has been read yet.
++    pub fn live(&self) -> Live {
++        let half = self.c.d / self.c.heads / 2;
++        let table = rope_table((self.c.left + 1) * self.c.chunk, half);
++        let at = self.c.chunk * half..(self.c.chunk + 1) * half;
++        let back = (table.0[at.clone()].to_vec(), table.1[at].iter().map(|s| -s).collect());
++        Live { states: self.new_states(), table, back, past: 0 }
++    }
++
++    /// The samples `live_chunk` reads, and how many samples after a chunk's first the next chunk's first is.
++    pub fn live_span(&self) -> (usize, usize) {
++        ((4 * (self.c.chunk - 1) + 6) * HOP + WIN, 4 * self.c.chunk * HOP)
++    }
++
++    /// Reads one chunk's samples and gives the kana head's log-probabilities [stream.chunk, kana tokens].
++    pub fn live_chunk(&self, live: &mut Live, samples: &[f32]) -> Vec<f32> {
++        assert_eq!(samples.len(), self.live_span().0);
++        let (feats, n) = self.fbank.features(samples);
++        let (mut x, rows) = self.subsample(&feats, n);
++        debug_assert_eq!(rows, self.c.chunk);
++        self.stream_blocks(&mut x, rows, live.past, &mut live.states, &live.table);
++        live.past += rows;
++        if live.past > self.c.left * self.c.chunk {
++            live.past -= rows;
++            let width = self.c.d / self.c.heads;
++            let mut turned = vec![0f32; width];
++            for k in live.states.iter_mut().flat_map(|s| s.k.chunks_exact_mut(width)) {
++                rotate(k, 0, &live.back, &mut turned);
++                k.copy_from_slice(&turned);
++            }
++        }
++        let mut lp = self.kana_logits(&x, rows);
++        for row in lp.chunks_exact_mut(self.c.n_tokens) {
++            log_softmax(row);
++        }
++        lp
++    }
++}
+diff --git a/crates/asr/src/stream.rs b/crates/asr/src/stream.rs
+index 82c6613..16b4f6d 100644
+--- a/crates/asr/src/stream.rs
++++ b/crates/asr/src/stream.rs
+@@ -12,8 +12,8 @@ use crate::model::{Block, Model, rope_table, rotate};
+ use crate::search::ctc_greedy;
+ 
+ /// The K (after RoPE) and V of the past frames [frames, d], and the last GLU outputs [taps - 1, d].
+-struct LayerState {
+-    k: Vec<f32>,
++pub(crate) struct LayerState {
++    pub(crate) k: Vec<f32>,
+     v: Vec<f32>,
+     conv: Vec<f32>,
+ }
+@@ -144,12 +144,31 @@ impl Model<'_> {
+         json!({"kana": kana, "ctc": ctc, "frames": total, "chunks": chunks})
+     }
+ 
++    pub(crate) fn new_states(&self) -> Vec<LayerState> {
++        (0..self.blocks.len())
++            .map(|_| LayerState { k: Vec::new(), v: Vec::new(), conv: vec![0f32; (self.c.kernel - 1) * self.c.d] }).collect()
++    }
++
++    /// One chunk's subsampled x [rows, d], whose first frame is at position `start`, through every block and the last norm.
++    pub(crate) fn stream_blocks(&self, x: &mut Vec<f32>, rows: usize, start: usize, states: &mut [LayerState],
++                                table: &(Vec<f32>, Vec<f32>)) {
++        for (block, state) in self.blocks.iter().zip(states) {
++            let f = block.ff1.apply(x, rows);
++            add_scaled(x, &f, 0.5);
++            let a = self.stream_attention(block, x, rows, start, state, table);
++            add(x, &a);
++            let c = self.stream_conv(block, x, rows, state);
++            add(x, &c);
++            let f = block.ff2.apply(x, rows);
++            add_scaled(x, &f, 0.5);
++        }
++        self.norm.apply(x);
++    }
++
+     /// An utterance of which nothing has been read yet.
+     pub fn streamed(&self) -> Streamed {
+-        let d = self.c.d;
+         Streamed {
+-            states: (0..self.blocks.len())
+-                .map(|_| LayerState { k: Vec::new(), v: Vec::new(), conv: vec![0f32; (self.c.kernel - 1) * d] }).collect(),
++            states: self.new_states(),
+             table: (Vec::new(), Vec::new()),
+             frames: 0,
+             kana: Vec::new(),
+@@ -189,17 +208,7 @@ impl Model<'_> {
+         let (mut x, rows) = self.subsample(&feats, n);
+         debug_assert_eq!(rows, end - start);
+         let t_sub = now();
+-        for (block, state) in self.blocks.iter().zip(streamed.states.iter_mut()) {
+-            let f = block.ff1.apply(&x, rows);
+-            add_scaled(&mut x, &f, 0.5);
+-            let a = self.stream_attention(block, &x, rows, start, state, &streamed.table);
+-            add(&mut x, &a);
+-            let c = self.stream_conv(block, &x, rows, state);
+-            add(&mut x, &c);
+-            let f = block.ff2.apply(&x, rows);
+-            add_scaled(&mut x, &f, 0.5);
+-        }
+-        self.norm.apply(&mut x);
++        self.stream_blocks(&mut x, rows, start, &mut streamed.states, &streamed.table);
+         let t_enc = now();
+         encoded(&x);
+         streamed.kana.extend(self.kana_logits(&x, rows).chunks_exact(self.c.n_tokens).map(argmax));
+diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
+index 3f7c3c5..08b4deb 100644
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -16,3 +16,6 @@ pub mod npy;
+ pub mod ops;
+ pub mod rounded;
+ pub mod weights;
++
++/// Whether this build has the 32-bit NEON kernels, those of `rounded` among them, and not the scalar code.
++pub const NEON: bool = cfg!(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"));

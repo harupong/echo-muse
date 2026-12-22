@@ -1,7 +1,7 @@
 # Third-Party Notices
 
 `echo-muse` is licensed under the [MIT License](LICENSE).
-`echo-muse` links third-party open-source components via Gradle (including [`nuitsjp/muse-gadget-android`](https://github.com/nuitsjp/muse-gadget-android) AARs that bundle `arm64-v8a` and `armeabi-v7a` native binaries `libmuse_opus.so` and `libmuse_wakeword.so`) governed by the licenses below.
+`echo-muse` links third-party open-source components via Gradle (including [`nuitsjp/muse-gadget-android`](https://github.com/nuitsjp/muse-gadget-android) AARs that bundle `arm64-v8a` and `armeabi-v7a` native binaries `libmuse_opus.so` and `libmuse_wakeword.so`), and this repository includes the prebuilt `app/src/main/jniLibs/armeabi-v7a/libchibi_wakeword.so`. They are governed by the licenses below.
 
 ---
 
@@ -152,7 +152,55 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## 6. Runtime Maven Dependencies (Fetched via Gradle)
+## 6. `chibi-runtime` & `chibi-asr` (Japanese wake word)
+
+- **Sources**:
+  - <https://github.com/simulacra-inc/chibi-runtime> (commit `bb96ae281328cd475a12f19dbeff5b04fd86e46e`), Copyright 2026 Sakasegawa
+  - <https://github.com/simulacra-inc/chibi-asr> (model weights `chibi-asr-int4.gguf`)
+- **Used in**:
+  - `app/src/main/jniLibs/armeabi-v7a/libchibi_wakeword.so` (`chibi-core` and `chibi-asr` crates, **modified** by `native/chibi_wakeword/chibi-runtime-neon.patch` and `native/chibi_wakeword/chibi-runtime-live.patch`; the patches quote parts of the original source)
+  - `assets/chibi-asr-int4.gguf` in the built APK. The weights are not part of this repository; the build adds them, unmodified, when they are present under `downloads/`
+- **License**: Apache License 2.0 (<http://www.apache.org/licenses/LICENSE-2.0>)
+
+---
+
+## 7. Rust Crates Linked into `libchibi_wakeword.so`
+
+| Crate | Version | License | Copyright |
+| :--- | :--- | :--- | :--- |
+| [`jni-sys`](https://github.com/sfackler/rust-jni-sys) | 0.3.0 | MIT OR Apache-2.0 | Copyright (c) 2015 The rust-jni-sys Developers |
+| [`serde_json`](https://github.com/serde-rs/json) | 1.0.157 | MIT OR Apache-2.0 | Erick Tryzelaar, David Tolnay |
+| [`serde_core`](https://github.com/serde-rs/serde) | 1.0.230 | MIT OR Apache-2.0 | Erick Tryzelaar, David Tolnay |
+| [`itoa`](https://github.com/dtolnay/itoa) | 1.0.19 | MIT OR Apache-2.0 | David Tolnay |
+| [`memchr`](https://github.com/BurntSushi/memchr) | 2.8.4 | Unlicense OR MIT | Copyright (c) 2015 Andrew Gallant |
+| [`zmij`](https://github.com/dtolnay/zmij) | 1.0.23 | MIT | David Tolnay |
+| [Rust standard library](https://github.com/rust-lang/rust) | 1.95.0 | MIT OR Apache-2.0 | The Rust Project Contributors |
+
+All of them are used under the MIT License:
+
+```text
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## 8. Runtime Maven Dependencies (Fetched via Gradle)
 
 - **Kotlin Coroutines** (`org.jetbrains.kotlinx:kotlinx-coroutines-*`) — Apache License 2.0
 - **OkHttp** (`com.squareup.okhttp3:okhttp`, transitive via `muse-gadget-android:core`) — Apache License 2.0
