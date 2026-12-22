@@ -17,6 +17,7 @@ export const updates = [
  summary:'Muse の通信の仕組みが変わって接続できなくなったり、セキュリティホールが見つかったりした場合に備え、Echo Muse で検証した通信部品を配布します。重要な更新が出たときは、Muse から理由と更新手順を受け取れます。',
  body:`<p>Meta の AI「Muse」は日々アップデートされており、通信の仕組みが変わって接続できなくなったり、場合によってはセキュリティホールが発見される可能性があります。これまでは、こうした問題に対応するために、Echo Muse を使う皆さんがそれぞれ手元の通信プログラムを修正する必要がありました。</p>
  <p>今回から、Muse との接続・通話・「Hey Muse」の呼びかけ検知といった通信プログラムの開発と検証は Echo Muse 側でまとめて請け負い、完成した部品として配布する形に切り替えました。</p>
+ <p><a class="repository" href="https://github.com/nuitsjp/muse-gadget-android" target="_blank" rel="noopener"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><use href="#github-mark"/></svg>muse-gadget-android（GitHub）</a></p>
  <h2>手間をかけずに最新の Muse へ対応</h2>
  <p>一度この変更を取り込めば、通信の仕組みの変更やセキュリティホールの修正に対応するときも、手元で通信プログラムを書き直す手間を省けます。通常は部品のバージョン番号を変更して再ビルドするだけです。追加の作業が必要な場合は、該当する開発ノートの手順に沿って更新できます。</p>
  <h2>大事な更新が出たときだけ Muse がお知らせ</h2>
