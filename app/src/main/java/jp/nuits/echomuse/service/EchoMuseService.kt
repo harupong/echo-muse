@@ -72,6 +72,20 @@ import jp.nuits.echomuse.audio.AndroidMic24kCapture
 import jp.nuits.echomuse.audio.AudioCoordinator
 import jp.nuits.echomuse.audio.EarconPlayer
 import jp.nuits.echomuse.ui.MainActivity
+import jp.nuits.echomuse.wakeword.ChibiModelStore
+import jp.nuits.echomuse.wakeword.ChibiWakeWordDetector
+import jp.nuits.echomuse.wakeword.MuseWakeWord
+import jp.nuits.echomuse.wakeword.OneBreathGate
+import jp.nuits.echomuse.wakeword.PreRollFrameBuffer
+import jp.nuits.echomuse.wakeword.WakeHandoff
+import jp.nuits.echomuse.wakeword.WakeVadGate
+import jp.nuits.echomuse.wakeword.WakeWordDetector
+import jp.nuits.echomuse.wakeword.WakeWordEngineType
+import jp.nuits.echomuse.wakeword.WakeWordKana
+import jp.nuits.echomuse.wakeword.WakeWordSettings
+import jp.nuits.echomuse.wakeword.WakeWordSettingsStore
+import jp.nuits.echomuse.wakeword.WakeWordStatus
+import jp.nuits.echomuse.wakeword.museNameToKeep
 import jp.nuits.muse.audio.AndroidPcm24kTrack
 import jp.nuits.muse.audio.AndroidSoundPlayer
 import jp.nuits.muse.audio.SoundPlayer
@@ -101,9 +115,7 @@ import jp.nuits.muse.protocol.VoicePcmSource
 import jp.nuits.muse.rtc.RealtimeVideoCall
 import jp.nuits.muse.rtc.VideoCallEvent
 import jp.nuits.muse.video.AndroidH264SurfaceDecoder
-import jp.nuits.muse.wakeword.PreRollFrameBuffer
 import jp.nuits.muse.wakeword.WakeSensitivity
-import jp.nuits.muse.wakeword.WakeWordDetector
 import org.json.JSONObject
 import java.io.Closeable
 import java.io.File
@@ -152,6 +164,7 @@ data class EchoMuseUiState(
     val pairingStatusText: String = "",
     val wakeWordEnabled: Boolean = true,
     val wakeSensitivity: WakeSensitivity = WakeSensitivity.DEFAULT,
+    val wakeWord: WakeWordStatus = WakeWordStatus.resolve(WakeWordSettings(), chibiAvailable = true),
     val wakeListeningActive: Boolean = false,
     val hardwareMicMuted: Boolean = false,
     val micRms: Int = 0,
@@ -330,6 +343,14 @@ object EchoMuseRuntime {
     private const val POST_HANGUP_GUARD_MS = 1_000L
     private const val WAKE_CHIME_MUTE_MS = 340L
     private const val READY_CHIME_MUTE_MS = 190L
+
+    private val SPEECH_RMS = WakeVadGate.rmsOf(WakeVadGate.THRESHOLD_DBFS)
+
+    /** Pauses within a request are shorter. */
+    private const val SPEECH_PAUSE_MS = 700L
+
+    /** A safety net only: [OneBreathGate] decides sooner. */
+    private const val WAKE_HOLD_MS = OneBreathGate.MAX_WAIT_MS + 160L
     private const val PENDING_END_CALL_TTL_MS = 10 * 60_000L
     private const val AVATAR_SYNC_INTERVAL_MS = 10_000L
     private const val CALL_AVATAR_SYNC_INTERVAL_MS = 2_000L
@@ -365,6 +386,21 @@ object EchoMuseRuntime {
     )
     private val preRollBuffer = PreRollFrameBuffer()
     private val detectorResetRequested = AtomicBoolean(false)
+    private val wakeWordLock = Any()
+    private var wakeWordStore: WakeWordSettingsStore? = null
+
+    /** Whose name `lastSyncedMuseName` is; empty while it is as read from disk. Guarded by [wakeWordLock]. */
+    private var museNameOwnerKey = ""
+
+    /** The call was started by a wake word of which it is not yet known whether a request follows at once. */
+    @Volatile
+    private var wakeDecisionPending = false
+
+    /** The request came in one breath with the wake word. */
+    @Volatile
+    private var oneBreathCall = false
+    @Volatile
+    private var lastSpeechElapsedMs = 0L
 
     private val isCallActive: Boolean
         get() = activeCallGen != 0L
@@ -374,10 +410,10 @@ object EchoMuseRuntime {
 
     private const val DEVICE_GUIDE_MD = """# Amazon Echo Show 5 (2nd Gen)
 
-A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x480 touchscreen, dual-microphone array, speaker, and local Hey Muse wake-word detection.
+A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x480 touchscreen, dual-microphone array, speaker, and local wake-word detection (your own Japanese name, or "Hey Muse").
 
 - Supports hands-free realtime voice conversations and live captions on screen.
-- Supports `echomuse.health` to inspect `sdk_version`, current local time (`now_iso`), timezone, uptime, memory, wake-word status, active timers/alerts, and alarms (`active_alarms_count`, `next_alarm_iso`).
+- Supports `echomuse.health` to inspect `sdk_version`, current local time (`now_iso`), timezone, uptime, memory, wake-word status (`wake_word_phrase`, `wake_word_engine`), active timers/alerts, and alarms (`active_alarms_count`, `next_alarm_iso`).
 - Supports `display.card` to pin or clear a short ambient status note on the clock screen.
 - Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds). It fails with `busy` while a timer or alarm rings.
 - Use `audio.set_volume` for media volume and `display.set_brightness` for system brightness. Both take an integer percent (0-100).
@@ -424,6 +460,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 val dir = File(ctx.filesDir, "musegadget")
                 storeDir = dir
                 store = GadgetStateStore(dir)
+                loadWakeWordSettings(dir)
                 installAlerts(AlertEngine(store = FileAlertStore(dir), clock = SystemAlertClock), SystemAlertClock)
                 freshlyInitializedAlerts = true
             }
@@ -482,6 +519,33 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         if (initialState != null) {
             _state.value = initialState
         }
+        loadWakeWordSettings(testStoreDir)
+    }
+
+    private fun loadWakeWordSettings(dir: File?) {
+        synchronized(wakeWordLock) {
+            val settingsStore = dir?.let { WakeWordSettingsStore(it) }
+            wakeWordStore = settingsStore
+            museNameOwnerKey = ""
+            val settings = settingsStore?.load() ?: WakeWordSettings()
+            _state.update { it.copy(wakeWord = WakeWordStatus.resolve(settings, chibiAvailable = true)) }
+        }
+    }
+
+    /**
+     * Ties the saved Muse name to [ownerKey]: a [resolvedName] replaces it, the name of another owner is
+     * forgotten, and that of the same owner stays when the server has not told it (yet). A name read from disk
+     * belongs to whoever is paired. Does nothing once [ownerKey] is no longer the paired owner.
+     */
+    private fun claimMuseName(ownerKey: String, resolvedName: String? = null) {
+        synchronized(wakeWordLock) {
+            val st = store
+            if (st != null && (st.loadPairing()?.pairingId ?: "") != ownerKey) return
+            val saved = _state.value.wakeWord.settings.lastSyncedMuseName
+            val name = museNameToKeep(saved, museNameOwnerKey, ownerKey, resolvedName)
+            museNameOwnerKey = ownerKey
+            if (name != saved) updateWakeWordSettings { it.copy(lastSyncedMuseName = name) }
+        }
     }
 
     fun refreshStateFromDisk() = refreshStateFromDiskInternal(null)
@@ -521,6 +585,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
         onDuringDiskLoadForTest?.invoke()
 
+        claimMuseName(ownerKey)
         _state.update { prev ->
             if ((st.loadPairing()?.pairingId ?: "") != ownerKey) {
                 return@update prev
@@ -528,7 +593,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             val sameOwner = ownerKey.isNotEmpty() && prev.pairedOwnerKey == ownerKey
             val hasLiveSession = ownerKey.isNotEmpty() && hasLiveControlSession(ownerKey)
             val effectiveConnected = sameOwner && hasLiveSession && prev.linkConnected
-            val effectiveName = if (sameOwner) prev.museName else "Muse"
+            val effectiveName = prev.wakeWord.settings.lastSyncedMuseName
+                .ifBlank { if (sameOwner) prev.museName else "Muse" }
             prev.copy(
                 initialized = true,
                 hasMicPermission = hasMic,
@@ -601,6 +667,53 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         if (_state.value.wakeSensitivity == next) return
         _state.update { it.copy(wakeSensitivity = next) }
         restartAudioLoop()
+    }
+
+    /** Picks the wake-word engine. Picking the kana engine again retries one that failed to start. */
+    fun setWakeWordEngine(engine: WakeWordEngineType) {
+        updateWakeWordSettings(retryChibi = engine == WakeWordEngineType.CHIBI_KANA) { it.copy(engine = engine) }
+    }
+
+    /**
+     * Applies [change] at once: the audio loop picks up a new name between two frames, and another engine
+     * by replacing its detector.
+     */
+    fun updateWakeWordSettings(retryChibi: Boolean = false, change: (WakeWordSettings) -> WakeWordSettings) {
+        synchronized(wakeWordLock) {
+            val before = _state.value.wakeWord
+            val settings = change(before.settings)
+            if (settings != before.settings) {
+                try {
+                    wakeWordStore?.save(settings)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not save the wake-word settings: ${e.message}")
+                }
+            }
+            setWakeWordStatusLocked(settings, before.chibiAvailable || retryChibi)
+        }
+    }
+
+    private fun markChibiUnavailable() {
+        synchronized(wakeWordLock) {
+            Log.w(TAG, "The kana wake-word engine is unavailable; falling back to ${WakeWordStatus.HEY_MUSE_PHRASE}")
+            setWakeWordStatusLocked(_state.value.wakeWord.settings, chibiAvailable = false)
+        }
+    }
+
+    private fun setWakeWordStatusLocked(settings: WakeWordSettings, chibiAvailable: Boolean) {
+        val next = WakeWordStatus.resolve(settings, chibiAvailable)
+        if (next == _state.value.wakeWord) return
+        _state.update { it.copy(wakeWord = next) }
+        logWakeWord(next)
+    }
+
+    private fun logWakeWord(status: WakeWordStatus) {
+        Log.i(
+            TAG,
+            "Wake word: engine=${status.engine} phrase=${status.phrase} museName=${status.settings.lastSyncedMuseName} " +
+                "targetKana=${status.target.targetKana} candidates=${status.target.allCandidates} " +
+                "follow=${status.settings.followMuseName}",
+        )
     }
 
     fun toggleNightDim() {
@@ -922,17 +1035,22 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
     }
 
-    fun startVoiceCall() {
-        if (_state.value.suspendedVmId != null) return
+    /**
+     * Starts a call. With a [handoff] it was the kana engine that heard its wake word, some time ago: the audio
+     * since then is kept, and [settleWakeHandoff] decides whether it holds a request.
+     * Returns whether this started a call.
+     */
+    fun startVoiceCall(handoff: WakeHandoff? = null): Boolean {
+        if (_state.value.suspendedVmId != null) return false
         val nowElapsed = SystemClock.elapsedRealtime()
         if (nowElapsed < _state.value.postHangupGuardUntilElapsedMs) {
-            return
+            return false
         }
-        val st = store ?: return
+        val st = store ?: return false
         val pairing = st.loadPairing()
         if (pairing == null) {
             _state.update { it.copy(setupOverrideStep = if (it.hasSdkToken) 2 else 1) }
-            return
+            return false
         }
         if (!_state.value.hasMicPermission) {
             _state.update {
@@ -941,16 +1059,16 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     errorMessage = "マイク権限が許可されていません",
                 )
             }
-            return
+            return false
         }
 
         val callGen: Long
         synchronized(callLock) {
             if (activeCallGen != 0L) {
-                return
+                return false
             }
             if (SystemClock.elapsedRealtime() < _state.value.postHangupGuardUntilElapsedMs) {
-                return
+                return false
             }
             callGen = ++nextCallGen
             activeCallGen = callGen
@@ -959,16 +1077,26 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
         closeSoundPlayer()
 
-        // Discard pre-wake audio so the spoken "Hey Muse" wake phrase (and local wake chime)
-        // is never transmitted to Muse as a user chat utterance.
-        preRollBuffer.startCapture(
-            includePreRoll = false,
-            muteUntilElapsedMs = SystemClock.elapsedRealtime() + WAKE_CHIME_MUTE_MS,
-        )
+        oneBreathCall = false
+        wakeDecisionPending = handoff != null
+        if (handoff == null) {
+            // Discard pre-wake audio so the spoken "Hey Muse" wake phrase (and local wake chime)
+            // is never transmitted to Muse as a user chat utterance.
+            preRollBuffer.startCapture(
+                includePreRoll = false,
+                muteUntilElapsedMs = SystemClock.elapsedRealtime() + WAKE_CHIME_MUTE_MS,
+            )
+        } else {
+            preRollBuffer.startCapture(
+                includePreRoll = true,
+                preRollFromElapsedMs = handoff.wakeStartMs,
+                holdUntilElapsedMs = SystemClock.elapsedRealtime() + WAKE_HOLD_MS,
+            )
+        }
         detectorResetRequested.set(true)
         audioCoordinator.onCallStarted()
         wakeDisplayAndBringToFront()
-        EarconPlayer.playWakeChime()
+        if (handoff == null) EarconPlayer.playWakeChime()
 
         _state.update { s ->
             if (isCallGenActive(callGen)) {
@@ -1196,8 +1324,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                     readyReceived = true
                                     val elapsed = SystemClock.elapsedRealtime() - callStartMs
                                     Log.i(TAG, "VoiceCall READY in ${elapsed}ms (prewarmed=$usedPrewarmed)")
-                                    preRollBuffer.muteUntil(SystemClock.elapsedRealtime() + READY_CHIME_MUTE_MS)
-                                    EarconPlayer.playReadyChime()
+                                    signalReady()
                                     _state.update { s ->
                                         if (isCallGenActive(callGen) && s.callPhase != CallPhase.IDLE) {
                                             s.copy(callPhase = CallPhase.LISTENING)
@@ -1289,8 +1416,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                         readyReceived = true
                                         val elapsed = SystemClock.elapsedRealtime() - callStartMs
                                         Log.i(TAG, "VideoCall READY in ${elapsed}ms via ${ev.transport} (prewarmed=$usedPrewarmed)")
-                                        preRollBuffer.muteUntil(SystemClock.elapsedRealtime() + READY_CHIME_MUTE_MS)
-                                        EarconPlayer.playReadyChime()
+                                        signalReady()
                                         _state.update { s ->
                                             if (isCallGenActive(callGen) && s.callPhase != CallPhase.IDLE) {
                                                 s.copy(callPhase = CallPhase.LISTENING, videoTransport = ev.transport)
@@ -1432,6 +1558,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 launchedJob.cancel()
             }
         }
+        return true
     }
 
     private fun wakeDisplayAndBringToFront() {
@@ -1472,6 +1599,31 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             } catch (_: Exception) {
             }
         }
+    }
+
+    /** The chime for "speak now", unless the user already does. */
+    private fun signalReady() {
+        val now = SystemClock.elapsedRealtime()
+        if (wakeDecisionPending || (oneBreathCall && now - lastSpeechElapsedMs < SPEECH_PAUSE_MS)) return
+        preRollBuffer.muteUntil(now + READY_CHIME_MUTE_MS)
+        EarconPlayer.playReadyChime()
+    }
+
+    /** Keeps the wake word and what follows it if that is a request; else drops it and asks for one. */
+    private fun settleWakeHandoff(decision: OneBreathGate.Decision) {
+        when (decision) {
+            OneBreathGate.Decision.PENDING -> return
+            OneBreathGate.Decision.ONE_BREATH -> {
+                oneBreathCall = true
+                preRollBuffer.releaseHold()
+            }
+            OneBreathGate.Decision.BARE_WAKE_WORD -> {
+                preRollBuffer.discardAndMute(SystemClock.elapsedRealtime() + WAKE_CHIME_MUTE_MS)
+                EarconPlayer.playWakeChime()
+            }
+        }
+        wakeDecisionPending = false
+        Log.i(TAG, "Wake word handoff: $decision")
     }
 
     fun hangupCall(reason: String = "user_hangup", playEndChime: Boolean = true) {
@@ -2200,12 +2352,14 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         } else {
             AvatarAssets()
         }
-        val name = resolvedMuseName?.takeIf { it.isNotBlank() } ?: "Muse"
+        // Called before the name is known, too: the last one then still holds.
+        claimMuseName(ownerKey, resolvedMuseName)
         _state.update { prev ->
             if (activeControlLink.get() !== link || !session.isReadyAndOpen || (st != null && !st.matchesPairing(ownerKey))) {
                 prev
             } else {
                 val sameOwner = prev.pairedOwnerKey == ownerKey
+                val name = prev.wakeWord.settings.lastSyncedMuseName.ifBlank { "Muse" }
                 prev.copy(
                     isPaired = true,
                     pairedOwnerKey = ownerKey,
@@ -2614,6 +2768,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     .put("uptime_seconds", SystemClock.elapsedRealtime() / 1000L)
                     .put("jvm_used_mb", (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024))
                     .put("wake_word_enabled", s.wakeWordEnabled)
+                    .put("wake_word_engine", s.wakeWord.engine.code)
+                    .put("wake_word_phrase", s.wakeWord.phrase)
                     .put("wake_listening_active", s.wakeListeningActive)
                     .put("hardware_mic_muted", s.hardwareMicMuted)
                     .put("active_timers_count", snap.timers.size)
@@ -2660,6 +2816,21 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         ensureAudioLoop(waitForPrevious = prev)
     }
 
+    /** The detector for the engine in effect. The kana engine that does not start gives way to "Hey Muse". */
+    private fun openWakeWordDetector(): WakeWordDetector {
+        val status = _state.value.wakeWord
+        if (status.engine == WakeWordEngineType.CHIBI_KANA) {
+            val detector = appContext?.let { ChibiModelStore.prepare(it) }
+                ?.let { ChibiWakeWordDetector.open(it, status.target) }
+            if (detector != null) {
+                logWakeWord(status)
+                return detector
+            }
+            markChibiUnavailable()
+        }
+        return MuseWakeWord(_state.value.wakeSensitivity)
+    }
+
     private fun ensureAudioLoop(waitForPrevious: Job? = null) {
         if (audioLoopJob?.isActive == true) return
         audioLoopJob = scope.launch {
@@ -2678,8 +2849,9 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 var record: AudioRecord? = null
                 var detector: WakeWordDetector? = null
                 try {
-                    val sensitivity = _state.value.wakeSensitivity
-                    detector = WakeWordDetector(sensitivity)
+                    var wake = openWakeWordDetector()
+                    detector = wake
+                    val oneBreathGate = OneBreathGate()
                     record = AndroidMic24kCapture().openRecord()
                     record.startRecording()
 
@@ -2727,8 +2899,19 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             preRollBuffer.pushFrame(pcmBytes, nowElapsed)
                         }
 
+                        val wakeWord = _state.value.wakeWord
+                        if (!wake.isAvailable() && wake is ChibiWakeWordDetector) markChibiUnavailable()
+                        val wantsChibi = _state.value.wakeWord.engine == WakeWordEngineType.CHIBI_KANA
+                        if (wantsChibi != (wake is ChibiWakeWordDetector)) {
+                            wake.close()
+                            wake = openWakeWordDetector()
+                            detector = wake
+                        }
+                        val chibi = wake as? ChibiWakeWordDetector
+                        chibi?.updateTarget(wakeWord.target)
+
                         if (detectorResetRequested.compareAndSet(true, false)) {
-                            detector.reset()
+                            wake.reset()
                         }
 
                         val curState = _state.value
@@ -2736,12 +2919,30 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
                         var woke = false
                         if (shouldDetect) {
-                            woke = detector.feed24k(frameShorts, readTotal)
+                            woke = wake.feed24k(frameShorts, 0, readTotal)
+                        }
+                        if (hwMuted) wake.onMicMuted()
+
+                        if (chibi != null) {
+                            val rms = WakeVadGate.rms(frameShorts, 0, readTotal)
+                            if (rms >= SPEECH_RMS) lastSpeechElapsedMs = nowElapsed
+                            oneBreathGate.observe(rms, nowElapsed)
+                            if (!callActive) {
+                                oneBreathGate.cancel()
+                                if (shouldDetect) {
+                                    preRollBuffer.pushFrame(
+                                        AndroidMic24kCapture.shortsToLittleEndianBytes(frameShorts, readTotal),
+                                        nowElapsed,
+                                    )
+                                }
+                            } else if (oneBreathGate.isPending) {
+                                settleWakeHandoff(oneBreathGate.decide(nowElapsed))
+                            }
                         }
 
                         val cur = _state.value
                         if (woke || cur.wakeListeningActive != shouldDetect || cur.hardwareMicMuted != hwMuted) {
-                            val score = if (woke) detector.takePeakScore() else 0f
+                            val score = if (woke) wake.takePeakScore() else 0f
                             _state.update { s ->
                                 s.copy(
                                     wakeListeningActive = shouldDetect,
@@ -2752,10 +2953,16 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         }
 
                         if (woke && !isCallActive) {
-                            detector.reset()
+                            val handoff = wake.takeHandoff()
+                            wake.reset()
                             val stoppedRinging = dismissRingingAlerts()
                             if (_state.value.startsCallOnWakeWord) {
-                                startVoiceCall()
+                                // The audio since the wake word is full of the alarm or the sound that was playing.
+                                val playingSound = runtimeSoundPlayer.state == SoundPlayer.State.BUSY
+                                val kept = handoff.takeIf { !stoppedRinging && !playingSound }
+                                if (startVoiceCall(kept) && kept != null) {
+                                    oneBreathGate.start(kept, SystemClock.elapsedRealtime())
+                                }
                             } else if (stoppedRinging) {
                                 EarconPlayer.playEndChime()
                             }
@@ -2869,7 +3076,7 @@ class EchoMuseService : Service() {
             "Echo Muse 常駐サービス",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "Hey Muse ウェイクワード待受と Muse 接続を維持します"
+            description = "ウェイクワード待受と Muse 接続を維持します"
             setShowBadge(false)
         }
         nm.createNotificationChannel(ch)
@@ -2900,6 +3107,7 @@ class AdminCommandReceiver : BroadcastReceiver() {
         const val ACTION_START_CALL = "jp.nuits.echomuse.ACTION_START_CALL"
         const val ACTION_HANGUP = "jp.nuits.echomuse.ACTION_HANGUP"
         const val ACTION_TOGGLE_WAKEWORD = "jp.nuits.echomuse.ACTION_TOGGLE_WAKEWORD"
+        const val ACTION_SET_WAKEWORD = "jp.nuits.echomuse.ACTION_SET_WAKEWORD"
         const val ACTION_START_TIMER = "jp.nuits.echomuse.ACTION_START_TIMER"
         const val ACTION_NOTIFY_ALERT = "jp.nuits.echomuse.ACTION_NOTIFY_ALERT"
         const val ACTION_DISMISS_ALERT = "jp.nuits.echomuse.ACTION_DISMISS_ALERT"
@@ -2948,6 +3156,19 @@ class AdminCommandReceiver : BroadcastReceiver() {
                 EchoMuseRuntime.setWakeWordEnabled(next)
                 resultCode = 0
                 resultData = "OK: wakeWordEnabled=$next"
+            }
+            ACTION_SET_WAKEWORD -> {
+                // adb shell am broadcast -a jp.nuits.echomuse.ACTION_SET_WAKEWORD [--es engine chibi|heymuse]
+                //   [--ez follow true|false] [--es kana キナコ] [--es aliases キラコ,キナゴ]
+                val error = setWakeWord(intent)
+                val status = EchoMuseRuntime.state.value.wakeWord
+                resultCode = if (error == null) 0 else 1
+                resultData = if (error != null) {
+                    "ERROR: $error"
+                } else {
+                    "OK: engine=${status.engine.code} phrase=${status.phrase} candidates=${status.target.allCandidates} " +
+                        "follow=${status.settings.followMuseName} chibiAvailable=${status.chibiAvailable}"
+                }
             }
             ACTION_START_TIMER -> {
                 val seconds = intent.getIntExtra("seconds", 180)
@@ -3010,6 +3231,34 @@ class AdminCommandReceiver : BroadcastReceiver() {
                 resultData = "OK: preview=$mode"
             }
         }
+    }
+
+    /** Null when done, else what was wrong with the extras; nothing is changed then. */
+    private fun setWakeWord(intent: Intent): String? {
+        val engine = intent.getStringExtra("engine")?.let {
+            WakeWordEngineType.fromCode(it) ?: return "engine must be chibi or heymuse"
+        }
+        val kana = intent.getStringExtra("kana")?.trim()
+        if (!kana.isNullOrEmpty() && WakeWordKana.readingOf(kana) == null) {
+            return "kana must be at least ${WakeWordKana.MIN_KANA_LENGTH} hiragana or katakana"
+        }
+        val aliases = intent.getStringExtra("aliases")?.let { WakeWordKana.parseAliases(it) }
+        aliases?.firstOrNull { WakeWordKana.readingOf(it) == null }?.let { return "alias is not kana: $it" }
+        // A reading is given to be used, unless said otherwise.
+        val follow = if (intent.hasExtra("follow")) {
+            intent.getBooleanExtra("follow", true)
+        } else {
+            false.takeIf { !kana.isNullOrEmpty() }
+        }
+        EchoMuseRuntime.updateWakeWordSettings(retryChibi = engine == WakeWordEngineType.CHIBI_KANA) {
+            it.copy(
+                engine = engine ?: it.engine,
+                followMuseName = follow ?: it.followMuseName,
+                customKana = kana ?: it.customKana,
+                customAliases = aliases ?: it.customAliases,
+            )
+        }
+        return null
     }
 }
 

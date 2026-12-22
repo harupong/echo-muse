@@ -79,6 +79,9 @@ import jp.nuits.echomuse.service.MediaAccessService
 import jp.nuits.echomuse.service.ScreenStage
 import jp.nuits.echomuse.service.allowsStandbyMotion
 import jp.nuits.echomuse.service.showsSuspendedNotice
+import jp.nuits.echomuse.wakeword.WakeWordEngineType
+import jp.nuits.echomuse.wakeword.WakeWordKana
+import jp.nuits.echomuse.wakeword.WakeWordStatus
 import jp.nuits.muse.protocol.AvatarAssets
 import jp.nuits.muse.protocol.GadgetStateStore
 import jp.nuits.muse.wakeword.WakeSensitivity
@@ -386,6 +389,11 @@ class MainActivity : Activity() {
     private lateinit var tokenStatus: TextView
     private lateinit var pairStatus: TextView
     private lateinit var wakeSwitch: android.widget.Switch
+    private lateinit var wakeSwitchLabel: TextView
+    private lateinit var wakeEngineButtons: Map<WakeWordEngineType, TextView>
+    private lateinit var wakeWordStatus: TextView
+    private lateinit var wakeFollowBtn: TextView
+    private lateinit var sensitivityRow: View
     private lateinit var modeButtons: List<TextView>
     private lateinit var sensitivityButtons: Map<WakeSensitivity, TextView>
 
@@ -1023,11 +1031,26 @@ class MainActivity : Activity() {
         isClickable = true
         place(label("設定", 30, true), 40, 28, 62, 54)
         place(roundButton(R.drawable.ic_close, "閉じる") { overlay.visibility = View.GONE }, 866, 28, 54, 54)
-        fun row(title: String, y: Int): LinearLayout {
+        val rows = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        // Wider than the rows, which leaves the scroll bar beside the buttons.
+        place(ScrollView(context).apply {
+            setPadding(0, 0, 16, 0)
+            scrollBarStyle = View.SCROLLBARS_OUTSIDE_OVERLAY
+            addView(rows)
+        }, 40, 82, 896, 398)
+        fun row(title: String, divided: Boolean = true): LinearLayout {
             val line = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
             line.addView(label(title, 22).apply { gravity = Gravity.CENTER_VERTICAL }, LinearLayout.LayoutParams(0, 70, 1f))
-            place(line, 40, y, 880, 74)
-            if (y > 82) place(View(context).apply { setBackgroundColor(0x21FFFFFF) }, 40, y, 880, 1)
+            // The divider belongs to the row, so that it goes when the row is hidden.
+            if (divided) {
+                line.background = android.graphics.drawable.LayerDrawable(
+                    arrayOf(android.graphics.drawable.ColorDrawable(0x21FFFFFF)),
+                ).apply {
+                    setLayerGravity(0, Gravity.TOP)
+                    setLayerHeight(0, 1)
+                }
+            }
+            rows.addView(line, LinearLayout.LayoutParams(MATCH_PARENT, 74))
             return line
         }
         fun LinearLayout.option(name: String, action: () -> Unit): TextView {
@@ -1039,33 +1062,52 @@ class MainActivity : Activity() {
             addView(button, LinearLayout.LayoutParams(WRAP_CONTENT, 48).apply { marginStart = 14 })
             return button
         }
-        val modes = row("通話モード", 82)
+        val modes = row("通話モード", divided = false)
         modeButtons = listOf("音声", "映像").mapIndexed { index, name ->
             modes.option(name) {
                 if (EchoMuseRuntime.state.value.videoCallEnabled != (index == 1)) EchoMuseRuntime.toggleVideoCallMode()
             }
         }
         wakeSwitch = android.widget.Switch(context).apply {
-            contentDescription = "Hey Muse の音声待受"
+            contentDescription = "ウェイクワードの音声待受"
             thumbTintList = android.content.res.ColorStateList(
                 arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(mint, Color.LTGRAY))
             switchMinWidth = 70
             setOnClickListener { EchoMuseRuntime.setWakeWordEnabled(isChecked) }
         }
-        row("「Hey Muse」で呼び出す", 156).addView(wakeSwitch, 80, 60)
-        val sensitivity = row("Hey Muse の感度", 230)
+        row("声で呼び出す").let {
+            wakeSwitchLabel = it.getChildAt(0) as TextView
+            it.addView(wakeSwitch, 80, 60)
+        }
+        val engines = row("ウェイクワード")
+        wakeEngineButtons = mapOf(
+            WakeWordEngineType.CHIBI_KANA to "カスタム日本語（自動追従）",
+            WakeWordEngineType.HEY_MUSE to WakeWordStatus.HEY_MUSE_PHRASE,
+        ).mapValues { (engine, name) -> engines.option(name) { EchoMuseRuntime.setWakeWordEngine(engine) } }
+        val reading = row("")
+        wakeWordStatus = (reading.getChildAt(0) as TextView).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, 18f)
+            setTextColor(0xFFB4C1DF.toInt())
+            maxLines = 2
+        }
+        wakeFollowBtn = reading.option("自動追従に戻す") {
+            EchoMuseRuntime.updateWakeWordSettings { it.copy(followMuseName = true) }
+        }
+        reading.option("読みを編集") { showWakeReadingDialog() }
+        val sensitivity = row("Hey Muse の感度")
+        sensitivityRow = sensitivity
         sensitivityButtons = mapOf(WakeSensitivity.LOW to "低", WakeSensitivity.DEFAULT to "標準",
             WakeSensitivity.HIGH to "高").mapValues { (level, name) ->
             sensitivity.option(name) { EchoMuseRuntime.setWakeSensitivity(level) }
         }
-        val pairing = row("Bluetooth ペアリング", 304)
+        val pairing = row("Bluetooth ペアリング")
         pairStatus = label("", 17).apply { setTextColor(0xFFB4C1DF.toInt()) }
         pairing.addView(pairStatus)
         pairing.option("再ペアリング") {
             overlay.visibility = View.GONE
             EchoMuseRuntime.openSetupStep(2)
         }
-        val token = row("SDKトークン", 378)
+        val token = row("SDKトークン")
         tokenStatus = label("", 17).apply { setTextColor(0xFFB4C1DF.toInt()) }
         token.addView(tokenStatus)
         token.option("変更") {
@@ -1436,6 +1478,86 @@ class MainActivity : Activity() {
         showManagedDialog(dialog)
     }
 
+    /** For a name without a kana reading, or one that is misheard. LineageOS has no Japanese keyboard: romaji will do. */
+    private fun showWakeReadingDialog() {
+        val settings = EchoMuseRuntime.state.value.wakeWord.settings
+        fun aliasesOf(text: String): List<Pair<String, String?>> =
+            WakeWordKana.parseAliases(text).map { it to WakeWordKana.fromRomaji(it) }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(6), dp(18), dp(2))
+        }
+        val preview = TextView(this).apply { setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f) }
+        fun field(hintText: String, value: String) = EditText(this).apply {
+            hint = hintText
+            setText(value)
+            setSelection(text.length)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_DONE
+            setSingleLine(true)
+        }
+        val kanaInput = field("読み（かな・ローマ字） 例: kinako", settings.customKana)
+        val aliasInput = field("聞き間違いの候補（カンマ区切り・省略可） 例: kirako", settings.customAliases.joinToString(","))
+
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("ウェイクワードの読み")
+            .setView(container.apply {
+                addView(preview)
+                addView(kanaInput)
+                addView(aliasInput)
+            })
+            .setPositiveButton("保存") { _, _ ->
+                val typed = kanaInput.text.toString().trim()
+                val aliases = aliasesOf(aliasInput.text.toString()).mapNotNull { it.second }
+                EchoMuseRuntime.updateWakeWordSettings(retryChibi = true) {
+                    if (typed.isEmpty()) {
+                        it.copy(customKana = "", customAliases = aliases, followMuseName = true)
+                    } else {
+                        // Kana is shown as typed; romaji as the katakana it stands for.
+                        val kana = typed.takeIf { t -> WakeWordKana.readingOf(t) != null }
+                            ?: WakeWordKana.fromRomaji(typed).orEmpty()
+                        it.copy(
+                            engine = WakeWordEngineType.CHIBI_KANA,
+                            customKana = kana,
+                            customAliases = aliases,
+                            followMuseName = false,
+                        )
+                    }
+                }
+            }
+            .setNegativeButton("キャンセル", null)
+            .create()
+
+        fun refresh() {
+            val typed = kanaInput.text.toString().trim()
+            val kana = WakeWordKana.fromRomaji(typed)
+            val aliases = aliasesOf(aliasInput.text.toString())
+            val badAlias = aliases.firstOrNull { it.second == null }?.first
+            val problem = when {
+                typed.isNotEmpty() && kana == null -> "読みはかなかローマ字で2文字以上にしてください"
+                badAlias != null -> "候補「$badAlias」を読めません"
+                else -> null
+            }
+            preview.text = problem ?: buildString {
+                append(if (typed.isEmpty()) "読みが空欄なら Muse の名前に自動追従します" else "聞き取る読み: $kana")
+                if (aliases.isNotEmpty()) append(" ／ 候補: ${aliases.joinToString("、") { it.second.orEmpty() }}")
+            }
+            preview.setTextColor(if (problem == null) 0xFF34D399.toInt() else 0xFFFBBF24.toInt())
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = problem == null
+        }
+        val watcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) = refresh()
+        }
+        kanaInput.addTextChangedListener(watcher)
+        aliasInput.addTextChangedListener(watcher)
+        showManagedDialog(dialog)
+        refresh()
+    }
+
     private fun updateClockText() {
         if (!::clockTextView.isInitialized) return
         val now = LocalDateTime.now()
@@ -1530,12 +1652,12 @@ class MainActivity : Activity() {
             ScreenStage.CALL -> renderCall(st)
             ScreenStage.SETUP -> renderSetup(st)
         }
-        renderAlertOverlay(primaryAlert)
+        renderAlertOverlay(primaryAlert, st)
         updateLiveAlertViews(st)
         if (settingsOverlay.visibility == View.VISIBLE) renderSettings(st)
     }
 
-    private fun renderAlertOverlay(alert: ActiveAlert?) {
+    private fun renderAlertOverlay(alert: ActiveAlert?, st: EchoMuseUiState) {
         if (!::alertOverlay.isInitialized) return
         if (alert == null) {
             cancelAlarmHold(showHint = false)
@@ -1551,7 +1673,9 @@ class MainActivity : Activity() {
             alertOverlay.visibility = View.VISIBLE
         }
         displayedAlert = alert
-        val renderKey = "${alert.occurrenceId}:${alert.ringing}:${alert.timedOut}"
+        // What to say to stop it, while the device listens.
+        val stopPhrase = st.wakeWord.phrase.takeIf { st.wakeWordEnabled && !st.hardwareMicMuted }
+        val renderKey = "${alert.occurrenceId}:${alert.ringing}:${alert.timedOut}:$stopPhrase"
         if (displayedAlertRenderKey == renderKey) return
         displayedAlertRenderKey = renderKey
         cancelAlarmHold(showHint = false)
@@ -1573,7 +1697,8 @@ class MainActivity : Activity() {
             alertTalkBtn.visibility = View.GONE
             if (alert.ringing) {
                 alarmSnoozeBtn.text = "スヌーズ（${alert.snoozeMinutesDefault}分）"
-                alertHintView.text = "画面タップ・音量ボタンでスヌーズ ／ 停止は右のボタンを1秒長押し"
+                alertHintView.text = "画面タップ・音量ボタンでスヌーズ ／ 停止は右のボタンを1秒長押し" +
+                    if (stopPhrase != null) "・または「$stopPhrase」" else ""
             } else {
                 alertPrimaryBtn.text = "閉じる"
                 alertPrimaryBtn.setTextColor(0xFF3B1D06.toInt())
@@ -1596,7 +1721,8 @@ class MainActivity : Activity() {
             alertSnoozeBtn.text = "+${alert.snoozeMinutesDefault}分延長"
             alertTalkBtn.visibility = View.GONE
             alertHintView.text = if (alert.ringing) {
-                "画面のどこかをタップ・音量ボタン・または「Hey Muse」で停止"
+                if (stopPhrase != null) "画面のどこかをタップ・音量ボタン・または「$stopPhrase」で停止"
+                else "画面のどこかをタップ・または音量ボタンで停止"
             } else {
                 "画面タップまたは音量ボタンで閉じられます"
             }
@@ -1692,7 +1818,12 @@ class MainActivity : Activity() {
             standbyNightBtn.icon(if (st.nightDimEnabled) R.drawable.ic_sun else R.drawable.ic_moon, 26)
             standbyNightBtn.contentDescription = if (st.nightDimEnabled) "通常の明るさ" else "夜間モード"
         }
-        pinnedNoticeView.text = st.pinnedNotice.ifEmpty { if (!st.linkConnected) st.linkStatusText else "" }
+        pinnedNoticeView.text = when {
+            st.pinnedNotice.isNotEmpty() -> st.pinnedNotice
+            !st.linkConnected -> st.linkStatusText
+            st.wakeWordEnabled && !muted -> "「${st.wakeWord.phrase}」と話しかけてください"
+            else -> ""
+        }
         val hasAvatar = st.errorSeverity == ErrorSeverity.NONE && st.avatarAssets.hasAnyMedia
         standbyPrimaryTitle.visibility = if (hasAvatar) View.GONE else View.VISIBLE
         if (hasAvatar) {
@@ -1849,7 +1980,7 @@ class MainActivity : Activity() {
                 setupSecondaryBtn.visibility = View.GONE
 
                 setupHelpTitle.text = "使い方"
-                setupHelp.text = "・「Hey Muse」と話しかけるか、待機画面の「タップして話す」を押すとリアルタイム音声対話が始まります。\n" +
+                setupHelp.text = "・「${st.wakeWord.phrase}」と話しかけるか、待機画面の「タップして話す」を押すとリアルタイム音声対話が始まります。\n" +
                     "・「さようなら」と言うか右下の「終了」を押すと待機時計に戻ります。"
             }
         }
@@ -1864,10 +1995,34 @@ class MainActivity : Activity() {
             background = if (selected) roundedBg(mint, 24f) else roundedBg(0x12FFFFFF, 24f, 0x2BFFFFFF, 1)
         }
         wakeSwitch.isChecked = st.wakeWordEnabled
+        wakeSwitchLabel.text = "「${st.wakeWord.phrase}」で呼び出す"
+        wakeEngineButtons.forEach { (engine, button) -> button.selectOption(engine == st.wakeWord.settings.engine) }
+        wakeWordStatus.text = describeWakeWord(st.wakeWord)
+        wakeWordStatus.setTextColor(
+            if (st.wakeWord.settings.engine == st.wakeWord.engine) 0xFFB4C1DF.toInt() else 0xFFFBBF24.toInt(),
+        )
+        val follow = st.wakeWord.settings.followMuseName
+        wakeFollowBtn.visibility = if (follow) View.GONE else View.VISIBLE
+        sensitivityRow.visibility = if (st.wakeWord.engine == WakeWordEngineType.HEY_MUSE) View.VISIBLE else View.GONE
         sensitivityButtons.forEach { (level, button) -> button.selectOption(level == st.wakeSensitivity) }
         modeButtons.forEachIndexed { i, button -> button.selectOption((i == 1) == st.videoCallEnabled) }
         tokenStatus.text = if (st.hasSdkToken) "登録済み" else "未登録"
         pairStatus.text = st.bleName + " ・ " + if (st.isPaired) st.linkStatusText else "未接続"
+    }
+
+    private fun describeWakeWord(status: WakeWordStatus): String {
+        val target = status.target
+        val museName = status.settings.lastSyncedMuseName
+        return when {
+            status.settings.engine == WakeWordEngineType.HEY_MUSE -> "現在: ${WakeWordStatus.HEY_MUSE_PHRASE}（内蔵モデル）"
+            target.needsManualReading && museName.isEmpty() ->
+                "Muse名を未取得のため ${WakeWordStatus.HEY_MUSE_PHRASE} で待受中"
+            target.needsManualReading ->
+                "⚠ Muse名「$museName」の読みを設定してください。今は ${WakeWordStatus.HEY_MUSE_PHRASE} で待受中"
+            !status.chibiAvailable -> "⚠ 日本語モデルを使えないため ${WakeWordStatus.HEY_MUSE_PHRASE} で待受中"
+            target.fromMuseName -> "現在: ${target.targetKana}（Muse名「$museName」に自動追従）"
+            else -> "現在: ${target.targetKana}（手動設定）"
+        }
     }
 
     private fun stillCacheKey(assets: AvatarAssets): String? {
