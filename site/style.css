@@ -205,6 +205,8 @@ h3{font-size:clamp(20px,1.75vw,25px);letter-spacing:-.03em;line-height:1.45;marg
 .content .references{margin-top:28px;padding-top:16px;border-top:1px solid var(--line);font-size:14px}
 .content h2{font-size:23px;color:var(--ink);margin:30px 0 10px;letter-spacing:-.03em}
 .content a{color:var(--accent);text-decoration:underline;text-underline-offset:3px}
+.content .repository{display:inline-flex;align-items:center;gap:8px;font-weight:600}
+.repository svg{flex:none}
 .jump{display:none}
 .prompt{min-width:0;border-radius:22px;padding:0 22px 20px;background:var(--pale);border:1px solid #dae5da}
 .bar{position:sticky;top:0;z-index:1;background:var(--pale);border-radius:22px 22px 0 0;padding:16px 0}
