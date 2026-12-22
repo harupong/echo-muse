@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { updates, promptFor, commitUrl } from './updates.mjs';
+import { shareImage } from './share-image.mjs';
 
 const origin = 'https://echo-muse.dev';
 const root = new URL('./', import.meta.url);
@@ -105,11 +106,15 @@ const hashedAssets = new Map();
 function emitAsset(srcPath, baseName, ext) {
  const key = `${baseName}.${ext}`;
  if (hashedAssets.has(key)) return hashedAssets.get(key);
- const buf = readBin(srcPath);
+ const publicPath = writeAsset(readBin(srcPath), baseName, ext);
+ hashedAssets.set(key, publicPath);
+ return publicPath;
+}
+
+function writeAsset(buf, baseName, ext) {
  const hash = createHash('sha256').update(buf).digest('hex').slice(0, 8);
  const publicPath = `/assets/${baseName}.${hash}.${ext}`;
  write(publicPath.slice(1), buf);
- hashedAssets.set(key, publicPath);
  return publicPath;
 }
 
@@ -134,7 +139,7 @@ function expandPictures(html) {
  return html.replace(/{{picture:(\w+):(\w+)(?::(lazy))?}}/g, (_, scene, sizeKey, lazy) => pictureTag(scene, sizeKey, Boolean(lazy)));
 }
 
-function page(path, title, description, content, { cssKeys, jsKey = null }) {
+async function page(path, title, description, content, { cssKeys, jsKey = null, note }) {
  const expanded = expandPictures(content);
  const rawCss = cssKeys.map(k => cssSections[k]).join('\n')
   .replaceAll('{{paperBg}}', paperBg)
@@ -143,7 +148,10 @@ function page(path, title, description, content, { cssKeys, jsKey = null }) {
  const jsKeys = ['auth', ...(jsKey ? [jsKey] : [])];
  const script = `<script>${jsKeys.map(k => minifyJs(jsSections[k])).join('')}</script>`;
  const symbols = buildSymbols(expanded);
- const fields = { title: escape(title), description: escape(description), canonical: origin + path, css, symbols, content: expanded, script };
+ const preview = await shareImage(path, title, note, symbolDefs);
+ const image = origin + writeAsset(preview, 'share-' + (note?.id ?? (path.slice(1) || 'home')), 'jpg');
+ const fields = { title: escape(title), description: escape(description), canonical: origin + path,
+  type: note ? 'article' : 'website', image, css, symbols, content: expanded, script };
  const navPath = path.startsWith('/notes/') ? '/' : path;
  const html = layout.replace(/{{(\w+)}}/g, (_, name) => fields[name])
   .replace(`class="navlink" href="${navPath}"`, `class="navlink" aria-current="${navPath === path ? 'page' : 'location'}" href="${navPath}"`);
@@ -197,15 +205,15 @@ const filters = [...new Set(notes.map(n => n.kind))].map(kind =>
 const home = read('index.html')
  .replace('{{filters}}', () => filters)
  .replace('{{entries}}', () => notes.map(entry).join(''));
-page('/', 'Echo Muse 開発ノート', 'Echo Show 5 で AI「Muse」を使うための更新記録。気になる改善は、お使いのAIにプロンプトを貼って反映できます。', home, {
+await page('/', 'Echo Muse 開発ノート', 'Echo Show 5 で AI「Muse」を使うための更新記録。気になる改善は、お使いのAIにプロンプトを貼って反映できます。', home, {
  cssKeys: ['common', 'hero', 'note-shared', 'home'],
  jsKey: 'home',
 });
-page('/about', 'Echo Museとは？ | Echo Muse 開発ノート', 'Echo Show 5 の画面にいるアバターと声で会話できる、Meta の AI「Muse」向けの個人プロジェクトです。', read('about.html'), {
+await page('/about', 'Echo Museとは？ | Echo Muse 開発ノート', 'Echo Show 5 の画面にいるアバターと声で会話できる、Meta の AI「Muse」向けの個人プロジェクトです。', read('about.html'), {
  cssKeys: ['common', 'hero', 'about'],
  jsKey: 'about',
 });
-page('/devices', '使える機種 | Echo Muse 開発ノート', 'Echo Muse の動作確認済み機種、OS を入れ替えられる候補、標準の Fire OS のまま使える可能性をまとめています。', read('devices.html'), {
+await page('/devices', '使える機種 | Echo Muse 開発ノート', 'Echo Muse の動作確認済み機種、OS を入れ替えられる候補、標準の Fire OS のまま使える可能性をまとめています。', read('devices.html'), {
  cssKeys: ['common', 'paper', 'devices'],
 });
 for (const [key, category, label, description, hint] of [
@@ -215,14 +223,14 @@ for (const [key, category, label, description, hint] of [
  const content = read('community.html').replaceAll('{{category}}', category)
   .replace('{{description}}', description).replace('{{art}}', read('img/' + key + '.svg'))
   .replace('{{label}}', label).replace('{{hint}}', hint).replaceAll('{{key}}', key);
- page('/' + key, 'みんなの' + category + ' | Echo Muse', description, content, {
+ await page('/' + key, 'みんなの' + category + ' | Echo Muse', description, content, {
   cssKeys: ['common', 'paper', 'community'], jsKey: 'community',
  });
 }
 for (const n of notes) {
- page('/notes/' + n.id, n.title + ' | Echo Muse 開発ノート', n.summary, article(n), {
+ await page('/notes/' + n.id, n.title + ' | Echo Muse 開発ノート', n.summary, article(n), {
   cssKeys: ['common', 'paper', 'note-shared', 'detail'],
-  jsKey: 'detail',
+  jsKey: 'detail', note: n,
  });
 }
 
