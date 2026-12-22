@@ -45,7 +45,10 @@ class DeviceControlsTest {
         assertTrue(description.guide.toByteArray(Charsets.UTF_8).size in 1..4096)
         assertTrue(description.guide.contains("echomuse.health"))
         assertTrue(description.guide.contains("sdk_version"))
-        assertTrue(description.guide.contains("sound.play"))
+        for (name in dummyCommands().map { it.name } - "echomuse.health") {
+            assertTrue("$name is missing in the guide", description.guide.contains("`$name`"))
+        }
+        assertFalse(description.guide.contains("device.health"))
 
         val names = dummyCommands().map { it.name }.toSet()
         assertEquals(
@@ -60,6 +63,15 @@ class DeviceControlsTest {
                 "media.next",
                 "media.previous",
                 "media.now_playing",
+                "timer.start",
+                "timer.list",
+                "timer.cancel",
+                "alert.notify",
+                "alert.dismiss",
+                "alert.snooze",
+                "alarm.set",
+                "alarm.list",
+                "alarm.cancel",
             ),
             names,
         )

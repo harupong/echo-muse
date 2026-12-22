@@ -9,11 +9,13 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
@@ -32,6 +34,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,7 +50,26 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import jp.nuits.echomuse.BuildConfig
+import kotlinx.coroutines.withTimeoutOrNull
+import jp.nuits.echomuse.alert.ActiveAlert
+import jp.nuits.echomuse.alert.AlarmCancelResult
+import jp.nuits.echomuse.alert.AlarmEntry
+import jp.nuits.echomuse.alert.AlarmSetResult
+import jp.nuits.echomuse.alert.AlertAlarmScheduler
+import jp.nuits.echomuse.alert.AlertClock
+import jp.nuits.echomuse.alert.AlertCommandHandler
+import jp.nuits.echomuse.alert.AlertEngine
+import jp.nuits.echomuse.alert.AlertFormatters
+import jp.nuits.echomuse.alert.AlertKind
+import jp.nuits.echomuse.alert.AlertSnapshot
+import jp.nuits.echomuse.alert.FileAlertStore
+import jp.nuits.echomuse.alert.SnoozeResult
+import jp.nuits.echomuse.alert.SystemAlertClock
+import jp.nuits.echomuse.alert.TimerCancelResult
+import jp.nuits.echomuse.alert.TimerStartResult
+import jp.nuits.echomuse.audio.AlertSoundPlayer
 import jp.nuits.echomuse.audio.AndroidMic24kCapture
+import jp.nuits.echomuse.audio.AudioCoordinator
 import jp.nuits.echomuse.audio.EarconPlayer
 import jp.nuits.echomuse.ui.MainActivity
 import jp.nuits.muse.audio.AndroidPcm24kTrack
@@ -149,6 +171,7 @@ data class EchoMuseUiState(
     val errorMessage: String = "",
     val setupOverrideStep: Int? = null, // null = automatic, 1 = Token step, 2 = BLE Pairing step
     val postHangupGuardUntilElapsedMs: Long = 0L,
+    val alertSnapshot: AlertSnapshot = AlertSnapshot(),
 ) {
     internal fun observeVm(owner: String, vmId: String, suspended: Boolean): EchoMuseUiState {
         if (!isPaired || pairedOwnerKey != owner || linkConnected) return this
@@ -199,7 +222,14 @@ object EchoMuseRuntime {
     private fun GadgetStateStore.matchesPairing(pairingId: String): Boolean =
         loadPairing()?.pairingId == pairingId
 
+    private fun ringingBusy() = CommandFailure("busy", "A timer or alarm is ringing on the device")
+
+    /**
+     * [syncAlertStateLocked] marks the alert as ringing before it closes the player, so that no player
+     * outlives that: one is either refused here or closed there.
+     */
     private fun obtainSoundPlayer(): SoundPlayer = synchronized(soundPlayerLock) {
+        if (audioCoordinator.isAlertRinging()) throw ringingBusy()
         val current = soundPlayer
         if (current != null && current.state != SoundPlayer.State.CLOSED) {
             current
@@ -211,11 +241,18 @@ object EchoMuseRuntime {
     internal val runtimeSoundPlayer: SoundPlayer = object : SoundPlayer {
         override val state: SoundPlayer.State
             get() = synchronized(soundPlayerLock) {
+                // Refuses the command before the MP3 is downloaded.
+                if (audioCoordinator.isAlertRinging()) return@synchronized SoundPlayer.State.BUSY
                 soundPlayer?.state?.takeIf { it != SoundPlayer.State.CLOSED } ?: SoundPlayer.State.IDLE
             }
 
         override suspend fun play(mp3: ByteArray, limitMs: Int): Int =
-            obtainSoundPlayer().play(mp3, limitMs)
+            try {
+                obtainSoundPlayer().play(mp3, limitMs)
+            } catch (e: CommandFailure) {
+                // An alert that starts while the MP3 is being prepared closes the player.
+                throw if (audioCoordinator.isAlertRinging()) ringingBusy() else e
+            }
     }
 
     internal fun closeSoundPlayer() {
@@ -237,6 +274,19 @@ object EchoMuseRuntime {
     private var avatarSyncOwnerKey: String = ""
     private var tokenRotateJob: Job? = null
     private var audioLoopJob: Job? = null
+    private var alertTickerJob: Job? = null
+    private val alertWakeChannel = Channel<Unit>(Channel.CONFLATED)
+    private val alertSyncLock = Any()
+
+    val audioCoordinator = AudioCoordinator()
+    private val alertSoundPlayer = AlertSoundPlayer()
+    private var alertEngine: AlertEngine? = null
+    private var alertCommands: AlertCommandHandler? = null
+
+    private data class AlertSyncEffects(
+        val wakeScreen: Boolean = false,
+        val preemptCall: Boolean = false,
+    )
 
     private val callLock = Any()
     private var nextCallGen: Long = 0L
@@ -327,22 +377,63 @@ object EchoMuseRuntime {
 A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x480 touchscreen, dual-microphone array, speaker, and local Hey Muse wake-word detection.
 
 - Supports hands-free realtime voice conversations and live captions on screen.
-- Supports `echomuse.health` to inspect `sdk_version`, uptime, memory, and wake-word status.
-- Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen.
-- Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds).
+- Supports `echomuse.health` to inspect `sdk_version`, current local time (`now_iso`), timezone, uptime, memory, wake-word status, active timers/alerts, and alarms (`active_alarms_count`, `next_alarm_iso`).
+- Supports `display.card` to pin or clear a short ambient status note on the clock screen.
+- Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds). It fails with `busy` while a timer or alarm rings.
 - Use `audio.set_volume` for media volume and `display.set_brightness` for system brightness. Both take an integer percent (0-100).
 - Use `media.play`, `media.pause`, `media.next`, `media.previous`, and `media.now_playing` for the active Android media player. Use pause for stop requests. These commands cannot launch a player.
-- On permission_required, explain the requested access and ask the user to allow it and return to Echo Muse. On permission_pending, wait for the user. Do not repeat the command or claim success. The device retries once on return and displays the result locally."""
+- On permission_required, explain the requested access and ask the user to allow it and return to Echo Muse. On permission_pending, wait for the user. Do not repeat the command or claim success. The device retries once on return and displays the result locally.
+- Arguments are type-checked: send integers and booleans as JSON numbers and booleans, never as strings, and omit optional arguments instead of sending null.
+- Local timers: ALWAYS use `timer.start`, `timer.list`, and `timer.cancel` for countdown timers (e.g. cooking or 3-minute cup noodles). Timers run locally on Echo Show 5 and ring reliably even offline. Briefly repeat `confirm_ja` back to the user.
+- Alarms (wake-up / bedside): ALWAYS use `alarm.set` (`time` "HH:MM" local 24h, optional `label`, optional `repeat`: none/daily/weekdays/weekends or e.g. "mon,wed,fri"), `alarm.list`, and `alarm.cancel` (`id`, `time`, `label`, or `all=true`) for clock-time alarms such as "明日7時に起こして" or "平日は毎朝6時半". Alarms ring locally at the device's local time even offline, with a gentle rising sound. Snoozing an alarm defaults to 9 minutes; dismissing one ringing occurrence never cancels future repeats. If `alarm.cancel` fails with `ambiguous`, ask the user which of `payload.matches` to cancel. Briefly repeat `confirm_ja` back to the user.
+- Date/time reminders: Manage scheduled reminders (e.g. "12/22 10時に買い出し") in Muse's own reminder/schedule system (do NOT use `timer.start` or `alarm.set` for calendar reminders). When the reminder becomes due, call `alert.notify` on Echo Show 5 to chime and show a full-screen reminder card.
+- Active alerts: Use `alert.dismiss` to stop ringing timers/alarms or close reminder cards, and `alert.snooze` to snooze."""
+
+    private fun installAlerts(engine: AlertEngine, clock: AlertClock) {
+        alertEngine = engine
+        alertCommands = AlertCommandHandler(
+            engine = engine,
+            clock = clock,
+            onNotificationPosted = { alert, chime -> scheduleNotificationChime(alert, chime) },
+        )
+    }
+
+    /** Null detaches the engine again and silences whatever rings. */
+    internal fun attachAlertsForTest(engine: AlertEngine?, clock: AlertClock = SystemAlertClock) {
+        synchronized(alertSyncLock) {
+            alertSoundPlayer.cancelNotificationChimes()
+            alertSoundPlayer.stopRinging()
+            audioCoordinator.onAlertRingingStopped()
+            if (engine != null) {
+                installAlerts(engine, clock)
+                syncAlertStateLocked(wakeScreenIfRinging = false)
+            } else {
+                alertEngine = null
+                alertCommands = null
+                _state.update { it.copy(alertSnapshot = AlertSnapshot()) }
+            }
+        }
+    }
 
     fun initialize(context: Context) {
         val ctx = context.applicationContext
+        var freshlyInitializedAlerts = false
         synchronized(this) {
             if (appContext == null) {
                 appContext = ctx
                 val dir = File(ctx.filesDir, "musegadget")
                 storeDir = dir
                 store = GadgetStateStore(dir)
+                installAlerts(AlertEngine(store = FileAlertStore(dir), clock = SystemAlertClock), SystemAlertClock)
+                freshlyInitializedAlerts = true
             }
+        }
+        if (freshlyInitializedAlerts) {
+            val effects = synchronized(alertSyncLock) {
+                val fired = alertEngine?.restoreFromStore().orEmpty()
+                syncAlertStateLocked(wakeScreenIfRinging = fired.isNotEmpty())
+            }
+            applyAlertEffects(effects)
         }
         refreshStateFromDisk()
         ensureBackgroundLoops()
@@ -711,6 +802,13 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         avatarSyncOwnerKey = ""
         val st = store
         st?.unpair()
+        // Only here, where the user asked for it on the device: alarms outlive a remote unpairing or a new owner.
+        val clearEffects = synchronized(alertSyncLock) {
+            alertSoundPlayer.cancelNotificationChimes()
+            alertEngine?.clearAll()
+            syncAlertStateLocked(wakeScreenIfRinging = false)
+        }
+        applyAlertEffects(clearEffects)
         val baseDir = storeDir ?: appContext?.let { File(it.filesDir, "musegadget") }
         if (st != null) {
             synchronized(pendingEndCallsLock) { prunePendingEndCallsLocked() }
@@ -777,8 +875,38 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     micRms = 1100,
                 )
             }
+            "timer_ringing" -> {
+                hangupCall("ui_preview")
+                postAlertNotification(
+                    title = "カップラーメン",
+                    body = "3分のタイマーが終了しました",
+                    chime = false,
+                    snoozeMinutes = 1,
+                    urgent = true,
+                )
+            }
+            "alarm_ringing" -> {
+                hangupCall("ui_preview")
+                val effects = synchronized(alertSyncLock) {
+                    val engine = alertEngine ?: return
+                    engine.postAlarmPreview("起床")
+                    syncAlertStateLocked(wakeScreenIfRinging = true)
+                }
+                applyAlertEffects(effects)
+            }
+            "reminder_notify" -> {
+                hangupCall("ui_preview")
+                postAlertNotification(
+                    title = "買い出し",
+                    body = "12/22 10:00 のリマインダー",
+                    chime = true,
+                    snoozeMinutes = 5,
+                    urgent = false,
+                )
+            }
             "reset" -> {
                 hangupCall("ui_preview")
+                dismissAlert()
                 _state.update {
                     it.copy(
                         callPhase = CallPhase.IDLE,
@@ -838,6 +966,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             muteUntilElapsedMs = SystemClock.elapsedRealtime() + WAKE_CHIME_MUTE_MS,
         )
         detectorResetRequested.set(true)
+        audioCoordinator.onCallStarted()
         wakeDisplayAndBringToFront()
         EarconPlayer.playWakeChime()
 
@@ -1266,6 +1395,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 } catch (_: Exception) {
                 }
                 if (endedAsActiveCall) {
+                    audioCoordinator.onCallEnded()
                     h264Decoder.resetSession()
                     preRollBuffer.reset()
                     detectorResetRequested.set(true)
@@ -1344,7 +1474,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
     }
 
-    fun hangupCall(reason: String = "user_hangup") {
+    fun hangupCall(reason: String = "user_hangup", playEndChime: Boolean = true) {
         var jobToCancel: Job? = null
         var voiceToStop: RealtimeVoiceCall? = null
         var videoToStop: RealtimeVideoCall? = null
@@ -1384,7 +1514,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
 
         if (wasActive) {
-            EarconPlayer.playEndChime()
+            audioCoordinator.onCallEnded()
+            if (playEndChime) {
+                EarconPlayer.playEndChime()
+            }
         }
 
         val tr = trackToRelease
@@ -1536,8 +1669,281 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         ensureLinkLoop()
         ensureTokenRotationLoop()
         ensureAvatarSyncLoop()
+        ensureAlertTickerLoop()
         if (_state.value.hasMicPermission) {
             ensureAudioLoop()
+        }
+    }
+
+    private fun ensureAlertTickerLoop() {
+        if (alertTickerJob?.isActive == true) return
+        alertTickerJob = scope.launch {
+            while (isActive) {
+                try {
+                    val engine = alertEngine
+                    if (engine == null) {
+                        delay(1000L)
+                        continue
+                    }
+                    val (effects, nextDelay) = synchronized(alertSyncLock) {
+                        val beforeSnap = _state.value.alertSnapshot
+                        val fired = engine.tick()
+                        val changed = fired.isNotEmpty() || engine.snapshot() != beforeSnap
+                        val syncEffects = if (changed) {
+                            syncAlertStateLocked(wakeScreenIfRinging = fired.isNotEmpty())
+                        } else {
+                            AlertSyncEffects()
+                        }
+                        syncEffects to engine.nextWakeupDelayMs()
+                    }
+                    applyAlertEffects(effects)
+
+                    if (nextDelay == null) {
+                        alertWakeChannel.receive()
+                    } else {
+                        val waitMs = when {
+                            nextDelay <= 1_000L -> nextDelay.coerceAtLeast(50L)
+                            nextDelay <= 30_000L -> 500L
+                            else -> (nextDelay - 5_000L).coerceAtMost(30_000L)
+                        }
+                        withTimeoutOrNull(waitMs) {
+                            alertWakeChannel.receive()
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "Alert ticker loop recovered from error: ${e.message}", e)
+                    delay(1000L)
+                }
+            }
+        }
+    }
+
+    fun onAlertAlarmWakeup() {
+        val effects = synchronized(alertSyncLock) {
+            val engine = alertEngine ?: return
+            val fired = engine.tick()
+            syncAlertStateLocked(wakeScreenIfRinging = fired.isNotEmpty())
+        }
+        applyAlertEffects(effects)
+    }
+
+    /**
+     * Wall clock was set or timezone changed (`ACTION_TIME_CHANGED` / `ACTION_TIMEZONE_CHANGED`):
+     * re-anchor future alarm occurrences to local time and reschedule AlarmManager.
+     */
+    fun onClockOrTimezoneChanged() {
+        val effects = synchronized(alertSyncLock) {
+            val engine = alertEngine ?: return
+            engine.recalculateAlarmsForClockChange()
+            val fired = engine.tick()
+            syncAlertStateLocked(wakeScreenIfRinging = fired.isNotEmpty())
+        }
+        applyAlertEffects(effects)
+    }
+
+    fun setAlarmLocal(
+        hour: Int,
+        minute: Int,
+        label: String = "",
+        repeatDays: Set<java.time.DayOfWeek> = emptySet(),
+    ): AlarmSetResult {
+        val (res, effects) = synchronized(alertSyncLock) {
+            val engine = alertEngine ?: return AlarmSetResult(ok = false, error = "not initialized")
+            val r = engine.setAlarm(hour = hour, minute = minute, rawLabel = label, repeatDays = repeatDays)
+            val eff = if (r.ok) syncAlertStateLocked(wakeScreenIfRinging = false) else AlertSyncEffects()
+            r to eff
+        }
+        applyAlertEffects(effects)
+        return res
+    }
+
+    fun cancelAlarmLocal(
+        id: String? = null,
+        label: String? = null,
+        hour: Int? = null,
+        minute: Int? = null,
+        cancelAll: Boolean = false,
+    ): AlarmCancelResult {
+        val (res, effects) = synchronized(alertSyncLock) {
+            val engine = alertEngine ?: return AlarmCancelResult(ok = false, error = "not initialized")
+            val r = engine.cancelAlarm(id = id, label = label, hour = hour, minute = minute, cancelAll = cancelAll)
+            val eff = if (r.ok && r.cancelled.isNotEmpty()) {
+                syncAlertStateLocked(wakeScreenIfRinging = false)
+            } else {
+                AlertSyncEffects()
+            }
+            r to eff
+        }
+        applyAlertEffects(effects)
+        return res
+    }
+
+    fun startTimerLocal(seconds: Int, label: String = ""): TimerStartResult {
+        val (res, effects) = synchronized(alertSyncLock) {
+            val engine = alertEngine ?: return TimerStartResult(ok = false, error = "not initialized")
+            val r = engine.startTimer(seconds = seconds, rawLabel = label)
+            val eff = if (r.ok) syncAlertStateLocked(wakeScreenIfRinging = false) else AlertSyncEffects()
+            r to eff
+        }
+        applyAlertEffects(effects)
+        return res
+    }
+
+    fun cancelTimerLocal(id: String? = null, label: String? = null, cancelAll: Boolean = false): TimerCancelResult {
+        val (res, effects) = synchronized(alertSyncLock) {
+            val engine = alertEngine ?: return TimerCancelResult(ok = false, error = "not initialized")
+            val r = engine.cancelTimer(id = id, label = label, cancelAll = cancelAll)
+            val eff = if (r.ok && r.cancelled.isNotEmpty()) {
+                syncAlertStateLocked(wakeScreenIfRinging = false)
+            } else {
+                AlertSyncEffects()
+            }
+            r to eff
+        }
+        applyAlertEffects(effects)
+        return res
+    }
+
+    fun postAlertNotification(
+        title: String,
+        body: String = "",
+        chime: Boolean = true,
+        snoozeMinutes: Int = AlertEngine.DEFAULT_REMINDER_SNOOZE_MIN,
+        urgent: Boolean = false,
+    ): ActiveAlert? {
+        val (alert, effects) = synchronized(alertSyncLock) {
+            val engine = alertEngine ?: return null
+            val posted = engine.postNotification(
+                rawTitle = title,
+                rawBody = body,
+                snoozeMinutes = snoozeMinutes,
+                urgent = urgent,
+            )
+            val eff = syncAlertStateLocked(wakeScreenIfRinging = urgent)
+            scheduleNotificationChime(posted, chime)
+            posted to eff.copy(wakeScreen = true)
+        }
+        applyAlertEffects(effects)
+        return alert
+    }
+
+    fun dismissAlert(occurrenceId: String? = null): Int {
+        val (count, effects) = synchronized(alertSyncLock) {
+            val engine = alertEngine ?: return 0
+            val removed = engine.dismiss(occurrenceId = occurrenceId, ringingOnly = false)
+            if (engine.snapshot().activeAlerts.isEmpty()) {
+                alertSoundPlayer.cancelNotificationChimes()
+            }
+            removed.size to syncAlertStateLocked(wakeScreenIfRinging = false)
+        }
+        applyAlertEffects(effects)
+        return count
+    }
+
+    fun dismissRingingAlerts(): Boolean {
+        val (stopped, effects) = synchronized(alertSyncLock) {
+            val engine = alertEngine ?: return false
+            val removed = engine.dismiss(occurrenceId = null, ringingOnly = true)
+            if (removed.isNotEmpty()) {
+                // Stop audio synchronously under alertSyncLock before wake chime or call starts.
+                true to syncAlertStateLocked(wakeScreenIfRinging = false)
+            } else {
+                false to AlertSyncEffects()
+            }
+        }
+        applyAlertEffects(effects)
+        return stopped
+    }
+
+    fun snoozeAlert(occurrenceId: String? = null, minutes: Int? = null): SnoozeResult {
+        val (res, effects) = synchronized(alertSyncLock) {
+            val engine = alertEngine ?: return SnoozeResult(ok = false, error = "not initialized")
+            val r = engine.snooze(occurrenceId = occurrenceId, minutes = minutes)
+            val eff = if (r.ok) syncAlertStateLocked(wakeScreenIfRinging = false) else AlertSyncEffects()
+            r to eff
+        }
+        applyAlertEffects(effects)
+        return res
+    }
+
+    private fun onAlertRingAutoTimeout() {
+        val effects = synchronized(alertSyncLock) {
+            val engine = alertEngine ?: return
+            engine.markRingingTimedOut()
+            syncAlertStateLocked(wakeScreenIfRinging = false)
+        }
+        applyAlertEffects(effects)
+    }
+
+    private fun scheduleNotificationChime(alert: ActiveAlert, chime: Boolean) {
+        if (!alert.ringing && chime) {
+            alertSoundPlayer.playNotificationChime(
+                acquirePolicy = { audioCoordinator.beginNotificationChime() },
+                onFinished = { audioCoordinator.onNotificationChimeFinished() },
+            )
+        }
+    }
+
+    /**
+     * Must be called while holding [alertSyncLock]. Keeps AlertEngine, UI StateFlow,
+     * AlarmManager, AlertSoundPlayer, and AudioCoordinator strictly serialized (H3).
+     */
+    private fun syncAlertStateLocked(wakeScreenIfRinging: Boolean): AlertSyncEffects {
+        val engine = alertEngine ?: return AlertSyncEffects()
+        val snap = engine.snapshot()
+        _state.update { it.copy(alertSnapshot = snap) }
+
+        val ctx = appContext
+        if (ctx != null) {
+            val nextDelay = engine.nextTriggerDelayMs()
+            if (nextDelay != null) {
+                AlertAlarmScheduler.scheduleNextTimer(ctx, nextDelay)
+            } else {
+                AlertAlarmScheduler.cancelTimer(ctx)
+            }
+            val nextAlarmEpoch = engine.nextAlarmEpochMs()
+            if (nextAlarmEpoch != null) {
+                AlertAlarmScheduler.scheduleNextAlarm(ctx, nextAlarmEpoch)
+            } else {
+                AlertAlarmScheduler.cancelAlarm(ctx)
+            }
+        }
+        alertWakeChannel.trySend(Unit)
+
+        var shouldPreemptCall = false
+        if (snap.hasRingingAlert) {
+            shouldPreemptCall = isCallActive
+            val isAlarm = snap.primaryAlert?.kind == AlertKind.ALARM
+            if (!alertSoundPlayer.isRinging()) {
+                audioCoordinator.onAlertRingingStarted()
+                closeSoundPlayer()
+                alertSoundPlayer.startRinging(isAlarm = isAlarm, onAutoTimeout = { onAlertRingAutoTimeout() })
+            } else if (alertSoundPlayer.isRingingAlarmMotif() != isAlarm) {
+                // Primary ringing alert switched kind (e.g. alarm fired during a ringing timer):
+                // restart with the matching motif. AudioCoordinator already holds the ringing state.
+                alertSoundPlayer.startRinging(isAlarm = isAlarm, onAutoTimeout = { onAlertRingAutoTimeout() })
+            }
+        } else if (alertSoundPlayer.isRinging() || audioCoordinator.isAlertRinging()) {
+            alertSoundPlayer.stopRinging()
+            audioCoordinator.onAlertRingingStopped()
+        }
+        if (snap.activeAlerts.isEmpty()) {
+            alertSoundPlayer.cancelNotificationChimes()
+        }
+        return AlertSyncEffects(
+            wakeScreen = wakeScreenIfRinging && snap.hasRingingAlert,
+            preemptCall = shouldPreemptCall,
+        )
+    }
+
+    private fun applyAlertEffects(effects: AlertSyncEffects) {
+        if (effects.preemptCall) {
+            hangupCall(reason = "alert_preempt", playEndChime = false)
+        }
+        if (effects.wakeScreen) {
+            wakeDisplayAndBringToFront()
         }
     }
 
@@ -2079,7 +2485,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             session.soundPlayCommand(player),
             Command(
                 name = "echomuse.health",
-                description = "Report muse-gadget-android sdk_version, uptime, JVM memory usage, and Hey Muse wake-word status on Echo Show 5.",
+                description = "Report muse-gadget-android sdk_version, current local time, uptime, free memory, wake-word status, active timers/alerts, and alarms on Echo Show 5.",
             ) { params -> invokeGuarded("echomuse.health", params) },
             Command(
                 name = "display.card",
@@ -2098,9 +2504,33 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 description = "Set manual system brightness. Zero means minimum, not screen off. Night dim still overrides brightness outside calls.",
                 required = percentParam,
             ) { params -> invokeGuarded("display.set_brightness", params) },
-        ) + MediaControls.descriptions.map { (name, description) ->
+        ) + AlertCommandHandler.commands(::invokeGuarded) + MediaControls.descriptions.map { (name, description) ->
             Command(name = name, description = description) { params -> invokeGuarded(name, params) }
         }
+    }
+
+    /**
+     * Runs one alert command with the engine, the UI state and the sound in step. The owner is checked again
+     * under [alertSyncLock]: [unpairDevice] unpairs before it clears the alerts under the same lock, so that a
+     * command either is refused here or has its effect cleared there.
+     */
+    private fun executeAlertCommand(name: String, params: JSONObject, ownerKey: String?): JSONObject {
+        val (payload, effects) = synchronized(alertSyncLock) {
+            if (ownerKey == null || store?.matchesPairing(ownerKey) != true) {
+                throw CommandFailure("unpaired", "unpaired")
+            }
+            val handler = alertCommands ?: throw CommandFailure("unavailable", "device unavailable")
+            val result = handler.execute(name, params)
+            val shouldWake = name == "alert.notify"
+            val syncEffects = if (name == "timer.list" || name == "alarm.list") {
+                AlertSyncEffects()
+            } else {
+                syncAlertStateLocked(wakeScreenIfRinging = shouldWake)
+            }
+            result to syncEffects.copy(wakeScreen = syncEffects.wakeScreen || shouldWake)
+        }
+        applyAlertEffects(effects)
+        return payload
     }
 
     internal suspend fun dispatchDeviceCommand(name: String, params: JSONObject, ownerKey: String): JSONObject {
@@ -2128,6 +2558,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         ownerKey: String? = null,
         onBeforeStateUpdateForTest: (() -> Unit)? = null,
     ): JSONObject {
+        if (AlertCommandHandler.handles(name)) return executeAlertCommand(name, params, ownerKey)
         return when (name) {
             in MediaControls.descriptions -> {
                 if (ownerKey == null || store?.matchesPairing(ownerKey) != true) {
@@ -2174,13 +2605,25 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             "echomuse.health" -> {
                 val rt = Runtime.getRuntime()
                 val s = _state.value
+                val zone = SystemAlertClock.zoneId()
+                val snap = s.alertSnapshot
                 JSONObject()
                     .put("sdk_version", BuildConfig.MUSE_GADGET_SDK_VERSION)
+                    .put("now_iso", AlertFormatters.formatIso(SystemAlertClock.epochMs(), zone))
+                    .put("timezone", zone.id)
                     .put("uptime_seconds", SystemClock.elapsedRealtime() / 1000L)
                     .put("jvm_used_mb", (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024))
                     .put("wake_word_enabled", s.wakeWordEnabled)
                     .put("wake_listening_active", s.wakeListeningActive)
                     .put("hardware_mic_muted", s.hardwareMicMuted)
+                    .put("active_timers_count", snap.timers.size)
+                    .put("ringing_alert_count", snap.activeAlerts.count { it.ringing })
+                    .put("active_alert_title", snap.primaryAlert?.title ?: "")
+                    .put("active_alarms_count", snap.alarms.count { it.enabled })
+                    .put(
+                        "next_alarm_iso",
+                        snap.nextAlarm?.let { AlertFormatters.formatIso(it.nextTriggerEpochMs, zone) } ?: "",
+                    )
             }
             "display.card" -> {
                 val st = store
@@ -2288,15 +2731,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             detector.reset()
                         }
 
-                        val inCooldown = nowElapsed < _state.value.postHangupGuardUntilElapsedMs
                         val curState = _state.value
-                        val shouldDetect = !callActive &&
-                            !inCooldown &&
-                            curState.wakeWordEnabled &&
-                            curState.suspendedVmId == null &&
-                            curState.isPaired &&
-                            curState.effectiveStage == ScreenStage.STANDBY &&
-                            !hwMuted
+                        val shouldDetect = curState.listensForWakeWord(callActive, hwMuted, nowElapsed)
 
                         var woke = false
                         if (shouldDetect) {
@@ -2317,7 +2753,12 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
                         if (woke && !isCallActive) {
                             detector.reset()
-                            startVoiceCall()
+                            val stoppedRinging = dismissRingingAlerts()
+                            if (_state.value.startsCallOnWakeWord) {
+                                startVoiceCall()
+                            } else if (stoppedRinging) {
+                                EarconPlayer.playEndChime()
+                            }
                         }
                     }
                 } catch (e: CancellationException) {
@@ -2364,22 +2805,59 @@ class EchoMuseService : Service() {
         }
     }
 
+    private var clockChangeReceiver: BroadcastReceiver? = null
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification())
         EchoMuseRuntime.initialize(this)
+        registerClockChangeReceiver()
+    }
+
+    override fun onDestroy() {
+        EchoMuseRuntime.closeSoundPlayer()
+        clockChangeReceiver?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (_: Exception) {
+            }
+        }
+        clockChangeReceiver = null
+        super.onDestroy()
+    }
+
+    /**
+     * `TIME_SET` / `TIMEZONE_CHANGED` cannot be declared in the manifest for modern targets, so the
+     * resident foreground service listens dynamically and re-anchors alarm schedules.
+     */
+    private fun registerClockChangeReceiver() {
+        if (clockChangeReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_TIME_CHANGED,
+                    Intent.ACTION_TIMEZONE_CHANGED,
+                    -> EchoMuseRuntime.onClockOrTimezoneChanged()
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(receiver, filter)
+        }
+        clockChangeReceiver = receiver
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         EchoMuseRuntime.initialize(this)
         EchoMuseRuntime.refreshPermissions()
         return START_STICKY
-    }
-
-    override fun onDestroy() {
-        EchoMuseRuntime.closeSoundPlayer()
-        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -2422,6 +2900,12 @@ class AdminCommandReceiver : BroadcastReceiver() {
         const val ACTION_START_CALL = "jp.nuits.echomuse.ACTION_START_CALL"
         const val ACTION_HANGUP = "jp.nuits.echomuse.ACTION_HANGUP"
         const val ACTION_TOGGLE_WAKEWORD = "jp.nuits.echomuse.ACTION_TOGGLE_WAKEWORD"
+        const val ACTION_START_TIMER = "jp.nuits.echomuse.ACTION_START_TIMER"
+        const val ACTION_NOTIFY_ALERT = "jp.nuits.echomuse.ACTION_NOTIFY_ALERT"
+        const val ACTION_DISMISS_ALERT = "jp.nuits.echomuse.ACTION_DISMISS_ALERT"
+        const val ACTION_SET_ALARM = "jp.nuits.echomuse.ACTION_SET_ALARM"
+        const val ACTION_CANCEL_ALARM = "jp.nuits.echomuse.ACTION_CANCEL_ALARM"
+        private val ADMIN_TIME_REGEX = Regex("^([01]?\\d|2[0-3]):([0-5]\\d)$")
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
@@ -2464,6 +2948,60 @@ class AdminCommandReceiver : BroadcastReceiver() {
                 EchoMuseRuntime.setWakeWordEnabled(next)
                 resultCode = 0
                 resultData = "OK: wakeWordEnabled=$next"
+            }
+            ACTION_START_TIMER -> {
+                val seconds = intent.getIntExtra("seconds", 180)
+                val label = intent.getStringExtra("label") ?: ""
+                val res = EchoMuseRuntime.startTimerLocal(seconds, label)
+                resultCode = if (res.ok) 0 else 1
+                resultData = if (res.ok) "OK: ${res.confirmJa}" else "ERROR: ${res.error}"
+            }
+            ACTION_NOTIFY_ALERT -> {
+                val title = intent.getStringExtra("title") ?: "リマインダー"
+                val body = intent.getStringExtra("body") ?: ""
+                val chime = intent.getBooleanExtra("chime", true)
+                val urgent = intent.getBooleanExtra("urgent", false)
+                val alert = EchoMuseRuntime.postAlertNotification(
+                    title = title,
+                    body = body,
+                    chime = chime,
+                    urgent = urgent,
+                )
+                resultCode = if (alert != null) 0 else 1
+                resultData = if (alert != null) "OK: ${alert.occurrenceId}" else "ERROR: not initialized"
+            }
+            ACTION_SET_ALARM -> {
+                // adb shell am broadcast -a jp.nuits.echomuse.ACTION_SET_ALARM --es time 07:00 --es label 起床 --es repeat weekdays
+                val time = ADMIN_TIME_REGEX.matchEntire((intent.getStringExtra("time") ?: "").trim())
+                val repeat = AlarmEntry.parseRepeatCode(intent.getStringExtra("repeat") ?: "none")
+                if (time == null || repeat == null) {
+                    resultCode = 1
+                    resultData = "ERROR: time must be HH:MM and repeat none/daily/weekdays/weekends/mon,tue,..."
+                } else {
+                    val res = EchoMuseRuntime.setAlarmLocal(
+                        hour = time.groupValues[1].toInt(),
+                        minute = time.groupValues[2].toInt(),
+                        label = intent.getStringExtra("label") ?: "",
+                        repeatDays = repeat,
+                    )
+                    resultCode = if (res.ok) 0 else 1
+                    resultData = if (res.ok) "OK: ${res.alarm?.id} ${res.confirmJa}" else "ERROR: ${res.error}"
+                }
+            }
+            ACTION_CANCEL_ALARM -> {
+                // adb shell am broadcast -a jp.nuits.echomuse.ACTION_CANCEL_ALARM [--es id alm_xxx] [--ez all true]
+                val res = EchoMuseRuntime.cancelAlarmLocal(
+                    id = intent.getStringExtra("id"),
+                    label = intent.getStringExtra("label"),
+                    cancelAll = intent.getBooleanExtra("all", false),
+                )
+                resultCode = if (res.ok) 0 else 1
+                resultData = if (res.ok) "OK: ${res.confirmJa}" else "ERROR: ${res.error}"
+            }
+            ACTION_DISMISS_ALERT -> {
+                val count = EchoMuseRuntime.dismissAlert()
+                resultCode = 0
+                resultData = "OK: dismissed=$count"
             }
             "jp.nuits.echomuse.ACTION_PREVIEW_UI" -> {
                 val mode = intent.getStringExtra("mode") ?: "reset"

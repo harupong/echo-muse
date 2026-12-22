@@ -1,6 +1,7 @@
 package jp.nuits.echomuse.ui
 
 import android.Manifest
+import android.annotation.SuppressLint
 import jp.nuits.echomuse.R
 import android.app.Activity
 import android.app.AlertDialog
@@ -30,9 +31,11 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
@@ -60,6 +63,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import jp.nuits.echomuse.alert.ActiveAlert
+import jp.nuits.echomuse.alert.AlarmEntry
+import jp.nuits.echomuse.alert.AlertEngine
+import jp.nuits.echomuse.alert.AlertFormatters
+import jp.nuits.echomuse.alert.AlertKind
+import jp.nuits.echomuse.alert.SystemAlertClock
 import jp.nuits.echomuse.service.CallPhase
 import jp.nuits.echomuse.service.CommandPermissions
 import jp.nuits.echomuse.service.EchoMuseRuntime
@@ -68,9 +77,12 @@ import jp.nuits.echomuse.service.EchoMuseUiState
 import jp.nuits.echomuse.service.ErrorSeverity
 import jp.nuits.echomuse.service.MediaAccessService
 import jp.nuits.echomuse.service.ScreenStage
+import jp.nuits.echomuse.service.allowsStandbyMotion
+import jp.nuits.echomuse.service.showsSuspendedNotice
 import jp.nuits.muse.protocol.AvatarAssets
 import jp.nuits.muse.protocol.GadgetStateStore
 import jp.nuits.muse.wakeword.WakeSensitivity
+import java.time.Instant
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -86,6 +98,7 @@ class PerimeterFrameView(context: android.content.Context) : View(context) {
         SPEAKING,
         WARNING,
         ERROR,
+        ALERT,
     }
 
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -138,11 +151,13 @@ class PerimeterFrameView(context: android.content.Context) : View(context) {
             SignalMode.SPEAKING -> 0xFF34D399.toInt() // Emerald
             SignalMode.WARNING -> 0xFFF59E0B.toInt() // Amber
             SignalMode.ERROR -> 0xFFEF4444.toInt() // Coral Red
+            SignalMode.ALERT -> 0xFFF59E0B.toInt() // Pulsing Amber for active timer/reminder
         }
 
         val pulse = when (mode) {
             SignalMode.CONNECTING -> (0.45 + 0.55 * (0.5 + 0.5 * sin(t * 2 * PI / 1.4))).toFloat()
             SignalMode.SPEAKING -> (0.65 + 0.35 * (0.5 + 0.5 * sin(t * 2 * PI / 0.9))).toFloat()
+            SignalMode.ALERT -> (0.35 + 0.65 * (0.5 + 0.5 * sin(t * 2 * PI / 0.75))).toFloat()
             SignalMode.THINKING -> 0.55f
             else -> 0.95f
         }
@@ -174,7 +189,7 @@ class PerimeterFrameView(context: android.content.Context) : View(context) {
             canvas.drawRoundRect(left, 0f, left + bandW, strokeWidthPx * 1.15f, dp(4f), dp(4f), sweepPaint)
         }
 
-        if (mode == SignalMode.CONNECTING || mode == SignalMode.THINKING || mode == SignalMode.SPEAKING) {
+        if (mode == SignalMode.CONNECTING || mode == SignalMode.THINKING || mode == SignalMode.SPEAKING || mode == SignalMode.ALERT) {
             postInvalidateDelayed(33L)
         }
     }
@@ -245,6 +260,41 @@ class StageVisualizerView(context: android.content.Context) : View(context) {
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
 }
 
+/**
+ * Pill button that fills left-to-right while it is being held (alarm "hold to stop").
+ * The fill is drawn beneath the label so the text stays readable.
+ */
+class HoldProgressButton(context: android.content.Context) : TextView(context) {
+    var cornerRadiusPx: Float = 44f
+    var progress: Float = 0f
+        set(value) {
+            val clamped = value.coerceIn(0f, 1f)
+            if (clamped != field) {
+                field = clamped
+                invalidate()
+            }
+        }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xE6FA686D.toInt()
+    }
+    private val clipPath = Path()
+    private val bounds = RectF()
+
+    override fun onDraw(canvas: Canvas) {
+        if (progress > 0f) {
+            bounds.set(0f, 0f, width.toFloat(), height.toFloat())
+            clipPath.reset()
+            clipPath.addRoundRect(bounds, cornerRadiusPx, cornerRadiusPx, Path.Direction.CW)
+            canvas.save()
+            canvas.clipPath(clipPath)
+            canvas.drawRect(0f, 0f, width * progress, height.toFloat(), fillPaint)
+            canvas.restore()
+        }
+        super.onDraw(canvas)
+    }
+}
+
 class MainActivity : Activity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var clockJob: Job? = null
@@ -260,6 +310,7 @@ class MainActivity : Activity() {
     private lateinit var callContainer: FrameLayout
     private lateinit var setupContainer: FrameLayout
     private lateinit var settingsOverlay: FrameLayout
+    private lateinit var alertOverlay: FrameLayout
 
     // Standby views
     private lateinit var micState: TextView
@@ -268,7 +319,30 @@ class MainActivity : Activity() {
     private lateinit var clockTextView: TextView
     private lateinit var dateTextView: TextView
     private lateinit var pinnedNoticeView: TextView
+    private lateinit var standbyTimerChip: LinearLayout
+    private lateinit var standbyTimerLabel: TextView
+    private lateinit var standbyTimerCountdown: TextView
     private lateinit var standbyNightBtn: TextView
+    private lateinit var standbyAlarmBadge: TextView
+
+    // Alert / Reminder overlay views
+    private lateinit var alertBadgeView: TextView
+    private lateinit var alertTitleView: TextView
+    private lateinit var alertSubtitleView: TextView
+    private lateinit var alertPrimaryBtn: TextView
+    private lateinit var alertSnoozeBtn: TextView
+    private lateinit var alertTalkBtn: TextView
+    private lateinit var alertHintView: TextView
+    private lateinit var alertActionsRow: LinearLayout
+    private lateinit var alarmActionsRow: LinearLayout
+    private lateinit var alarmSnoozeBtn: TextView
+    private lateinit var alarmHoldStopBtn: HoldProgressButton
+    private var alarmHoldJob: Job? = null
+    private var brightnessRampJob: Job? = null
+    private var brightnessRampOccurrenceId: String? = null
+    private var displayedAlert: ActiveAlert? = null
+    private var displayedAlertRenderKey: String? = null
+    private var activeDialog: AlertDialog? = null
     private lateinit var standbyPrimaryCard: FrameLayout
     private lateinit var standbyAvatarImage: ImageView
     private lateinit var standbyAvatarVideo: TextureView
@@ -322,7 +396,12 @@ class MainActivity : Activity() {
     companion object {
         private val TIME_FMT = DateTimeFormatter.ofPattern("HH:mm")
         private val DATE_FMT = DateTimeFormatter.ofPattern("M月d日　EEEE", Locale.JAPANESE)
+        private val ALARM_NEXT_FMT = DateTimeFormatter.ofPattern("M/d(E) HH:mm", Locale.JAPANESE)
         private const val REQ_PERMISSIONS = 2001
+        private const val ALARM_HOLD_TO_STOP_MS = 1_000L
+        private const val ALARM_RAMP_DURATION_MS = 8_000L
+        private const val ALARM_RAMP_START_BRIGHTNESS = 0.05f
+        private const val ALARM_RAMP_END_BRIGHTNESS = 0.85f
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -345,8 +424,15 @@ class MainActivity : Activity() {
         clockJob = uiScope.launch {
             while (isActive) {
                 updateClockText()
-                walk.tick(standbyContainer.isShown && hasWindowFocus() && settingsOverlay.visibility != View.VISIBLE,
-                    EchoMuseRuntime.state.value.nightDimEnabled)
+                updateLiveAlertViews(EchoMuseRuntime.state.value)
+                val st = EchoMuseRuntime.state.value
+                walk.tick(
+                    standbyContainer.isShown &&
+                        hasWindowFocus() &&
+                        settingsOverlay.visibility != View.VISIBLE &&
+                        alertOverlay.visibility != View.VISIBLE,
+                    st.nightDimEnabled,
+                )
                 delay(1000L)
             }
         }
@@ -403,27 +489,30 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showCommandResult(message: String) {
+    private fun hideCommandResult() {
         commandBanner?.let { rootFrame.removeView(it) }
+        commandBanner = null
+    }
+
+    private fun showCommandResult(message: String) {
+        hideCommandResult()
+        // Nothing may distract from the buttons that stop the ringing.
+        if (EchoMuseRuntime.state.value.alertSnapshot.hasRingingAlert) return
         val banner = label(message, 23, true).apply {
             setTextColor(ink)
             background = roundedBg(mint, 25f)
             setPadding(24, 12, 24, 12)
             maxWidth = 864
             maxLines = 2
-            ellipsize = android.text.TextUtils.TruncateAt.END
+            ellipsize = TextUtils.TruncateAt.END
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         commandBanner = banner
         val layout = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
         layout.bottomMargin = 32
-        rootFrame.addView(banner, layout)
-        banner.postDelayed({
-            if (commandBanner === banner) {
-                rootFrame.removeView(banner)
-                commandBanner = null
-            }
-        }, 5_000L)
+        // Above every screen, but below a reminder card.
+        rootFrame.addView(banner, rootFrame.indexOfChild(alertOverlay), layout)
+        banner.postDelayed({ if (commandBanner === banner) hideCommandResult() }, 5_000L)
     }
 
     override fun onAttachedToWindow() {
@@ -436,8 +525,48 @@ class MainActivity : Activity() {
         if (hasFocus) applyImmersiveFullscreen()
     }
 
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            val active = displayedAlert
+            if (active != null) {
+                // Ignore auto-repeat so a held key cannot snooze/dismiss the next alert as well.
+                if ((event?.repeatCount ?: 0) == 0) {
+                    snoozeOrDismissFromQuickAction(active)
+                }
+                return true
+            }
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    /**
+     * Quick actions (volume keys, Back, background tap): a ringing morning ALARM snoozes so a
+     * half-asleep press never silences it for good; anything else is dismissed immediately.
+     */
+    private fun snoozeOrDismissFromQuickAction(active: ActiveAlert) {
+        if (active.kind == AlertKind.ALARM && active.ringing) {
+            snoozeDisplayedAlert(active)
+        } else {
+            EchoMuseRuntime.dismissAlert(active.occurrenceId)
+        }
+    }
+
+    private fun snoozeDisplayedAlert(active: ActiveAlert) {
+        cancelAlarmHold(showHint = false)
+        val res = EchoMuseRuntime.snoozeAlert(active.occurrenceId, active.snoozeMinutesDefault)
+        if (!res.ok && ::alertHintView.isInitialized) {
+            alertHintView.setTextColor(0xFFFF949A.toInt())
+            alertHintView.text = "スヌーズできませんでした（タイマー上限 ${AlertEngine.MAX_ACTIVE_TIMERS} 件または保存エラー）"
+        }
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        val activeAlert = displayedAlert
+        if (activeAlert != null) {
+            snoozeOrDismissFromQuickAction(activeAlert)
+            return
+        }
         if (::settingsOverlay.isInitialized && settingsOverlay.visibility == View.VISIBLE) {
             settingsOverlay.visibility = View.GONE
             return
@@ -469,9 +598,14 @@ class MainActivity : Activity() {
         super.onPause()
         walk.stop()
         releaseClip()
+        cancelAlarmHold(showHint = false)
+        stopBrightnessRamp()
     }
 
     override fun onDestroy() {
+        cancelAlarmHold(showHint = false)
+        stopBrightnessRamp()
+        dismissActiveDialog()
         releaseClip()
         EchoMuseRuntime.attachVideoSurface(null)
         callLiveSurface?.release()
@@ -521,6 +655,7 @@ class MainActivity : Activity() {
         setupContainer = buildSetupLayout()
         suspendedPanel = buildSuspendedLayout()
         settingsOverlay = buildSettingsOverlay()
+        alertOverlay = buildAlertOverlay()
 
         perimeterView = PerimeterFrameView(this)
         dimScrimView = View(this).apply {
@@ -534,6 +669,7 @@ class MainActivity : Activity() {
         rootFrame.addView(setupContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(suspendedPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(settingsOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        rootFrame.addView(alertOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(perimeterView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(dimScrimView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
@@ -638,10 +774,56 @@ class MainActivity : Activity() {
                 gravity = Gravity.START or Gravity.CENTER_VERTICAL
             }
             place(clockTextView, 0, 0, 420, 170)
-            dateTextView = label("", 26).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
-            place(dateTextView, 9, 157, 410, 42)
+            dateTextView = label("", 26).apply {
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                maxLines = 1
+                // Leaves room for the alarm badge on the right; shrinks only if a long date would clip.
+                setAutoSizeTextTypeUniformWithConfiguration(20, 26, 1, TypedValue.COMPLEX_UNIT_PX)
+            }
+            place(dateTextView, 9, 157, 250, 42)
+            val alarmBadgeHolder = FrameLayout(context)
+            standbyAlarmBadge = label("", 20, true).apply {
+                setTextColor(0xFFFFD8B5.toInt())
+                background = roundedBg(0x26FB923C, 19f, 0x99FB923C.toInt(), 2)
+                setPadding(16, 0, 16, 0)
+                maxLines = 1
+                maxWidth = 176
+                ellipsize = TextUtils.TruncateAt.END
+                visibility = View.GONE
+                contentDescription = "アラーム"
+                setOnClickListener { showAlarmListDialog() }
+            }
+            alarmBadgeHolder.addView(
+                standbyAlarmBadge,
+                FrameLayout.LayoutParams(WRAP_CONTENT, MATCH_PARENT, Gravity.END or Gravity.CENTER_VERTICAL),
+            )
+            place(alarmBadgeHolder, 256, 159, 176, 38)
             pinnedNoticeView = label("", 17).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
             place(pinnedNoticeView, 9, 200, 426, 56)
+            standbyTimerChip = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = roundedBg(0x33F59E0B, 24f, 0xBBF59E0B.toInt(), 2)
+                setPadding(18, 0, 18, 0)
+                visibility = View.GONE
+                setOnClickListener { showCancelTimerDialog() }
+                standbyTimerLabel = label("", 21, true).apply {
+                    gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                    setTextColor(0xFFFFE4A3.toInt())
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                addView(standbyTimerLabel, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+                standbyTimerCountdown = label("", 22, true).apply {
+                    gravity = Gravity.CENTER_VERTICAL or Gravity.END
+                    setTextColor(Color.WHITE)
+                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                    maxLines = 1
+                    setPadding(12, 0, 0, 0)
+                }
+                addView(standbyTimerCountdown, LinearLayout.LayoutParams(WRAP_CONTENT, MATCH_PARENT))
+            }
+            place(standbyTimerChip, 6, 204, 426, 48)
         }
         panel.place(clock, 35, 105, 440, 256)
         clock.pivotY = 105f
@@ -892,6 +1074,315 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun buildAlertOverlay() = FrameLayout(this).apply {
+        visibility = View.GONE
+        isClickable = true
+        setBackgroundColor(0xF20D1428.toInt())
+        setOnClickListener {
+            val active = displayedAlert ?: return@setOnClickListener
+            when {
+                // Tapping anywhere on a ringing morning alarm snoozes; stopping needs the hold button.
+                active.kind == AlertKind.ALARM && active.ringing -> snoozeDisplayedAlert(active)
+                active.ringing || active.kind == AlertKind.TIMER || active.kind == AlertKind.ALARM ->
+                    EchoMuseRuntime.dismissAlert(active.occurrenceId)
+            }
+        }
+
+        alertBadgeView = label("", 22, true).apply {
+            setPadding(26, 10, 26, 10)
+            background = roundedBg(0x33F59E0B, 26f, 0xCCF59E0B.toInt(), 2)
+            setTextColor(0xFFFFE4A3.toInt())
+        }
+        place(alertBadgeView, 280, 30, 400, 52)
+
+        alertTitleView = label("", 54, true).apply {
+            setTextColor(Color.WHITE)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        place(alertTitleView, 56, 94, 848, 146)
+
+        alertSubtitleView = label("", 26, false).apply {
+            setTextColor(0xFFCBD5E1.toInt())
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        place(alertSubtitleView, 56, 244, 848, 92)
+
+        val actions = LinearLayout(context).apply {
+            gravity = Gravity.CENTER
+            orientation = LinearLayout.HORIZONTAL
+        }
+        alertActionsRow = actions
+        alertPrimaryBtn = label("停止", 26, true).apply {
+            setTextColor(0xFF240D14.toInt())
+            background = roundedBg(0xFFFA686D.toInt(), 36f)
+            setPadding(42, 0, 42, 0)
+            setOnClickListener {
+                val active = displayedAlert ?: return@setOnClickListener
+                EchoMuseRuntime.dismissAlert(active.occurrenceId)
+            }
+        }
+        actions.addView(alertPrimaryBtn, LinearLayout.LayoutParams(WRAP_CONTENT, 72))
+
+        alertSnoozeBtn = label("+1分", 23, true).apply {
+            setTextColor(Color.WHITE)
+            background = roundedBg(0x22FFFFFF, 36f, 0x55FFFFFF, 2)
+            setPadding(32, 0, 32, 0)
+            setOnClickListener {
+                val active = displayedAlert ?: return@setOnClickListener
+                snoozeDisplayedAlert(active)
+            }
+        }
+        actions.addView(alertSnoozeBtn, LinearLayout.LayoutParams(WRAP_CONTENT, 72).apply { marginStart = 18 })
+
+        alertTalkBtn = label("Muse に話す", 23, true).apply {
+            setTextColor(ink)
+            background = roundedBg(mint, 36f)
+            setPadding(30, 0, 30, 0)
+            visibility = View.GONE
+            setOnClickListener {
+                val active = displayedAlert ?: return@setOnClickListener
+                EchoMuseRuntime.dismissAlert(active.occurrenceId)
+                EchoMuseRuntime.startVoiceCall()
+            }
+        }
+        actions.addView(alertTalkBtn, LinearLayout.LayoutParams(WRAP_CONTENT, 72).apply { marginStart = 18 })
+        place(actions, 40, 344, 880, 76)
+
+        // Morning alarm actions: wide one-tap snooze on the left, deliberate 1 s hold-to-stop on the right.
+        alarmActionsRow = LinearLayout(context).apply {
+            gravity = Gravity.CENTER
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+        }
+        alarmSnoozeBtn = label("スヌーズ（9分）", 32, true).apply {
+            setTextColor(0xFF3B1D06.toInt())
+            background = roundedBg(0xFFFDBA74.toInt(), 44f)
+            setOnClickListener {
+                val active = displayedAlert ?: return@setOnClickListener
+                snoozeDisplayedAlert(active)
+            }
+        }
+        alarmActionsRow.addView(alarmSnoozeBtn, LinearLayout.LayoutParams(420, 88))
+        alarmHoldStopBtn = HoldProgressButton(context).apply {
+            text = "長押しで停止"
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, 26f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            cornerRadiusPx = 44f
+            background = roundedBg(0x33FA686D, 44f, 0xCCFA686D.toInt(), 2)
+            contentDescription = "1秒間長押しでアラームを停止"
+        }
+        bindAlarmHoldToStop(alarmHoldStopBtn)
+        alarmActionsRow.addView(alarmHoldStopBtn, LinearLayout.LayoutParams(260, 88).apply { marginStart = 28 })
+        place(alarmActionsRow, 40, 336, 880, 92)
+
+        alertHintView = label("", 18).apply {
+            setTextColor(0xFF94A3B8.toInt())
+        }
+        place(alertHintView, 40, 430, 880, 32)
+    }
+
+    private fun showManagedDialog(dialog: AlertDialog) {
+        dismissActiveDialog()
+        activeDialog = dialog
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) {
+                activeDialog = null
+            }
+        }
+        dialog.show()
+    }
+
+    private fun dismissActiveDialog() {
+        val dlg = activeDialog
+        activeDialog = null
+        try {
+            if (dlg != null && dlg.isShowing) {
+                dlg.dismiss()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun showCancelTimerDialog() {
+        val timers = EchoMuseRuntime.state.value.alertSnapshot.timers
+        if (timers.isEmpty()) return
+        val nowElapsed = SystemAlertClock.elapsedMs()
+        val next = timers.first()
+        val rem = AlertFormatters.formatCountdown(next.remainingMs(nowElapsed))
+        val msg = if (timers.size == 1) {
+            "「${next.displayLabel}」（残り $rem）をキャンセルしますか？"
+        } else {
+            val lines = timers.joinToString("\n") { t ->
+                val r = AlertFormatters.formatCountdown(t.remainingMs(nowElapsed))
+                "・${t.displayLabel}（残り $r）"
+            }
+            "稼働中のタイマー（${timers.size}件）:\n$lines"
+        }
+        val builder = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("タイマー")
+            .setMessage(msg)
+            .setNegativeButton("閉じる", null)
+        if (timers.size == 1) {
+            builder.setPositiveButton("キャンセルする") { _, _ ->
+                EchoMuseRuntime.cancelTimerLocal(id = next.id)
+            }
+        } else {
+            builder.setPositiveButton("すべてキャンセル") { _, _ ->
+                EchoMuseRuntime.cancelTimerLocal(cancelAll = true)
+            }
+            builder.setNeutralButton("先頭だけキャンセル") { _, _ ->
+                EchoMuseRuntime.cancelTimerLocal(id = next.id)
+            }
+        }
+        showManagedDialog(builder.create())
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun bindAlarmHoldToStop(btn: HoldProgressButton) {
+        btn.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> startAlarmHold()
+                MotionEvent.ACTION_MOVE -> {
+                    if (ev.x < 0f || ev.y < 0f || ev.x > v.width || ev.y > v.height) {
+                        cancelAlarmHold(showHint = true)
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> cancelAlarmHold(showHint = true)
+            }
+            // Consume everything so the overlay's tap-to-snooze never sees touches on this button.
+            true
+        }
+    }
+
+    private fun startAlarmHold() {
+        val target = displayedAlert ?: return
+        if (target.kind != AlertKind.ALARM || !target.ringing) return
+        alarmHoldJob?.cancel()
+        alarmHoldStopBtn.progress = 0f
+        alertHintView.setTextColor(0xFF94A3B8.toInt())
+        alertHintView.text = "そのまま押し続けると停止します…"
+        val targetId = target.occurrenceId
+        alarmHoldJob = uiScope.launch {
+            val startedAt = SystemClock.uptimeMillis()
+            while (isActive) {
+                val p = (SystemClock.uptimeMillis() - startedAt).toFloat() / ALARM_HOLD_TO_STOP_MS
+                if (p >= 1f) break
+                alarmHoldStopBtn.progress = p
+                delay(16L)
+            }
+            if (!isActive) return@launch
+            alarmHoldStopBtn.progress = 1f
+            alarmHoldJob = null
+            // Bound to the occurrence the hold started on (M6): never stops a newer alert.
+            if (displayedAlert?.occurrenceId == targetId) {
+                EchoMuseRuntime.dismissAlert(targetId)
+            }
+        }
+    }
+
+    /** Cancels an in-progress hold. No-op once the hold completed or if none is running. */
+    private fun cancelAlarmHold(showHint: Boolean) {
+        val job = alarmHoldJob ?: return
+        alarmHoldJob = null
+        job.cancel()
+        if (::alarmHoldStopBtn.isInitialized) alarmHoldStopBtn.progress = 0f
+        if (showHint && ::alertHintView.isInitialized) {
+            alertHintView.setTextColor(0xFFFFE4A3.toInt())
+            alertHintView.text = "1秒間長押しすると停止します"
+        }
+    }
+
+    /**
+     * With night-dim on, a ringing alarm raises screen brightness gradually ("sunrise") instead of
+     * jumping to full brightness. Idempotent per occurrence.
+     */
+    private fun startBrightnessRamp(occurrenceId: String) {
+        if (brightnessRampOccurrenceId == occurrenceId) return
+        brightnessRampJob?.cancel()
+        brightnessRampOccurrenceId = occurrenceId
+        brightnessRampJob = uiScope.launch {
+            val startedAt = SystemClock.uptimeMillis()
+            while (isActive) {
+                val t = ((SystemClock.uptimeMillis() - startedAt).toFloat() / ALARM_RAMP_DURATION_MS).coerceIn(0f, 1f)
+                val lp = window.attributes
+                lp.screenBrightness = ALARM_RAMP_START_BRIGHTNESS + (ALARM_RAMP_END_BRIGHTNESS - ALARM_RAMP_START_BRIGHTNESS) * t
+                window.attributes = lp
+                if (t >= 1f) break
+                delay(100L)
+            }
+        }
+    }
+
+    private fun stopBrightnessRamp() {
+        brightnessRampJob?.cancel()
+        brightnessRampJob = null
+        if (brightnessRampOccurrenceId != null) {
+            brightnessRampOccurrenceId = null
+            // Force renderState to re-apply the normal / night-dim brightness.
+            lastAppliedDimBrightness = null
+        }
+    }
+
+    private fun describeAlarm(a: AlarmEntry): String {
+        val name = if (a.label.isNotEmpty()) "　${a.label}" else ""
+        val next = if (a.enabled) {
+            "\n　次回 " + ALARM_NEXT_FMT.format(Instant.ofEpochMilli(a.nextTriggerEpochMs).atZone(SystemAlertClock.zoneId()))
+        } else {
+            "\n　（無効）"
+        }
+        return "${a.timeText}$name（${a.repeatSummaryJa()}）$next"
+    }
+
+    private fun showAlarmListDialog() {
+        val alarms = EchoMuseRuntime.state.value.alertSnapshot.alarms
+        if (alarms.isEmpty()) return
+        val builder = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(if (alarms.size == 1) "アラーム" else "アラーム（${alarms.size}件）")
+            .setNegativeButton("閉じる", null)
+        if (alarms.size == 1) {
+            val a = alarms.first()
+            builder.setMessage(describeAlarm(a))
+            builder.setPositiveButton("解除する") { _, _ ->
+                EchoMuseRuntime.cancelAlarmLocal(id = a.id)
+            }
+        } else {
+            builder.setItems(alarms.map { describeAlarm(it) }.toTypedArray()) { _, which ->
+                alarms.getOrNull(which)?.let { showConfirmCancelAlarmDialog(it) }
+            }
+            builder.setPositiveButton("すべて解除") { _, _ ->
+                showConfirmCancelAllAlarmsDialog(alarms.size)
+            }
+        }
+        showManagedDialog(builder.create())
+    }
+
+    private fun showConfirmCancelAlarmDialog(a: AlarmEntry) {
+        val name = if (a.label.isNotEmpty()) " ${a.label}" else ""
+        val extra = if (a.isRepeating) "\n以降の繰り返しも鳴らなくなります。" else ""
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("アラームを解除")
+            .setMessage("${a.timeText}$name（${a.repeatSummaryJa()}）を解除しますか？$extra")
+            .setPositiveButton("解除する") { _, _ -> EchoMuseRuntime.cancelAlarmLocal(id = a.id) }
+            .setNegativeButton("戻る") { _, _ -> showAlarmListDialog() }
+            .create()
+        showManagedDialog(dialog)
+    }
+
+    private fun showConfirmCancelAllAlarmsDialog(count: Int) {
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("すべてのアラームを解除")
+            .setMessage("セット中のアラーム${count}件をすべて解除しますか？")
+            .setPositiveButton("すべて解除") { _, _ -> EchoMuseRuntime.cancelAlarmLocal(cancelAll = true) }
+            .setNegativeButton("戻る") { _, _ -> showAlarmListDialog() }
+            .create()
+        showManagedDialog(dialog)
+    }
+
     private fun showTokenInputDialog() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -925,22 +1416,24 @@ class MainActivity : Activity() {
         container.addView(counterText)
         container.addView(input)
 
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Muse Gadget SDKトークンを入力")
             .setView(container)
             .setPositiveButton("保存") { _, _ ->
                 val res = EchoMuseRuntime.setSdkToken(input.text.toString())
                 if (res.isFailure) {
-                    AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    val errDlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                         .setTitle("トークン形式エラー")
                         .setMessage(res.exceptionOrNull()?.message ?: "無効なトークンです")
                         .setPositiveButton("再入力") { _, _ -> showTokenInputDialog() }
                         .setNegativeButton("キャンセル", null)
-                        .show()
+                        .create()
+                    showManagedDialog(errDlg)
                 }
             }
             .setNegativeButton("キャンセル", null)
-            .show()
+            .create()
+        showManagedDialog(dialog)
     }
 
     private fun updateClockText() {
@@ -983,17 +1476,32 @@ class MainActivity : Activity() {
                 lastLiveVideoH = 0
             }
         }
-        val applyLowBrightness = st.nightDimEnabled && stage != ScreenStage.CALL
+        val primaryAlert = st.alertSnapshot.primaryAlert
+        val applyLowBrightness = st.nightDimEnabled &&
+            stage != ScreenStage.CALL &&
+            (primaryAlert == null || primaryAlert.timedOut)
         dimScrimView.visibility = if (applyLowBrightness) View.VISIBLE else View.GONE
-        if (lastAppliedDimBrightness != applyLowBrightness) {
-            lastAppliedDimBrightness = applyLowBrightness
-            val lp = window.attributes
-            lp.screenBrightness = if (applyLowBrightness) 0.02f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-            window.attributes = lp
+        val rampAlarm = primaryAlert?.takeIf {
+            st.nightDimEnabled && it.kind == AlertKind.ALARM && it.ringing
+        }
+        if (rampAlarm != null) {
+            // Sunrise ramp owns window brightness while a night-time alarm rings.
+            if (resumed) startBrightnessRamp(rampAlarm.occurrenceId)
+            lastAppliedDimBrightness = null
+        } else {
+            stopBrightnessRamp()
+            if (lastAppliedDimBrightness != applyLowBrightness) {
+                lastAppliedDimBrightness = applyLowBrightness
+                val lp = window.attributes
+                lp.screenBrightness = if (applyLowBrightness) 0.02f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                window.attributes = lp
+            }
         }
 
         // Perimeter frame signal
         val sig = when {
+            primaryAlert != null && primaryAlert.ringing ->
+                PerimeterFrameView.SignalMode.ALERT
             st.callPhase == CallPhase.CONNECTING || st.callPhase == CallPhase.WAKING_VM ->
                 PerimeterFrameView.SignalMode.CONNECTING
             st.callPhase == CallPhase.LISTENING -> PerimeterFrameView.SignalMode.LISTENING
@@ -1006,13 +1514,13 @@ class MainActivity : Activity() {
         perimeterView.setSignal(sig, applyLowBrightness)
         perimeterView.setCountdown(if (sig == PerimeterFrameView.SignalMode.LISTENING) st.hangupSeconds else 0)
 
-        val showSuspended = stage == ScreenStage.STANDBY && st.suspendedVmId != null
+        val showSuspended = st.showsSuspendedNotice
         suspendedPanel.visibility = if (showSuspended) View.VISIBLE else View.GONE
         standbyContainer.visibility = if (stage == ScreenStage.STANDBY && !showSuspended) View.VISIBLE else View.GONE
         callContainer.visibility = if (stage == ScreenStage.CALL) View.VISIBLE else View.GONE
         setupContainer.visibility = if (stage == ScreenStage.SETUP) View.VISIBLE else View.GONE
 
-        if (stage != ScreenStage.STANDBY || showSuspended) walk.stop()
+        if (!st.allowsStandbyMotion) walk.stop()
         // The live H.264 decoder and local avatar clips share the hardware decoder.
         if (stage == ScreenStage.SETUP || (stage == ScreenStage.CALL && st.videoCallEnabled)) releaseClip()
         ensureStillBitmapLoaded(st.avatarAssets)
@@ -1022,7 +1530,134 @@ class MainActivity : Activity() {
             ScreenStage.CALL -> renderCall(st)
             ScreenStage.SETUP -> renderSetup(st)
         }
+        renderAlertOverlay(primaryAlert)
+        updateLiveAlertViews(st)
         if (settingsOverlay.visibility == View.VISIBLE) renderSettings(st)
+    }
+
+    private fun renderAlertOverlay(alert: ActiveAlert?) {
+        if (!::alertOverlay.isInitialized) return
+        if (alert == null) {
+            cancelAlarmHold(showHint = false)
+            alertOverlay.visibility = View.GONE
+            displayedAlert = null
+            displayedAlertRenderKey = null
+            return
+        }
+        dismissActiveDialog()
+        if (alert.ringing) hideCommandResult()
+        if (alertOverlay.visibility != View.VISIBLE) {
+            settingsOverlay.visibility = View.GONE
+            alertOverlay.visibility = View.VISIBLE
+        }
+        displayedAlert = alert
+        val renderKey = "${alert.occurrenceId}:${alert.ringing}:${alert.timedOut}"
+        if (displayedAlertRenderKey == renderKey) return
+        displayedAlertRenderKey = renderKey
+        cancelAlarmHold(showHint = false)
+        alarmHoldStopBtn.progress = 0f
+
+        alertHintView.setTextColor(0xFF94A3B8.toInt())
+        val showAlarmActions = alert.kind == AlertKind.ALARM && alert.ringing
+        alarmActionsRow.visibility = if (showAlarmActions) View.VISIBLE else View.GONE
+        alertActionsRow.visibility = if (showAlarmActions) View.GONE else View.VISIBLE
+        alertSnoozeBtn.visibility = View.VISIBLE
+
+        val isTimerOrRinging = alert.kind == AlertKind.TIMER || alert.ringing
+        if (alert.kind == AlertKind.ALARM) {
+            alertBadgeView.text = if (alert.timedOut) "⏰ アラーム終了（自動消音）" else "⏰ アラーム"
+            alertBadgeView.background = roundedBg(0x33FB923C, 26f, 0xCCFB923C.toInt(), 2)
+            alertBadgeView.setTextColor(0xFFFFD8B5.toInt())
+            alertTitleView.text = alert.title
+            alertSubtitleView.text = alert.body
+            alertTalkBtn.visibility = View.GONE
+            if (alert.ringing) {
+                alarmSnoozeBtn.text = "スヌーズ（${alert.snoozeMinutesDefault}分）"
+                alertHintView.text = "画面タップ・音量ボタンでスヌーズ ／ 停止は右のボタンを1秒長押し"
+            } else {
+                alertPrimaryBtn.text = "閉じる"
+                alertPrimaryBtn.setTextColor(0xFF3B1D06.toInt())
+                alertPrimaryBtn.background = roundedBg(0xFFFDBA74.toInt(), 36f)
+                alertSnoozeBtn.text = "${alert.snoozeMinutesDefault}分後にもう一度"
+                alertHintView.text = "画面タップまたは音量ボタンで閉じられます"
+            }
+        } else if (isTimerOrRinging) {
+            alertBadgeView.text = when {
+                alert.timedOut -> "⏱ タイマー終了（自動消音）"
+                alert.kind == AlertKind.TIMER -> "⏱ タイマー終了"
+                else -> "🔔 重要な通知"
+            }
+            alertBadgeView.background = roundedBg(0x33F59E0B, 26f, 0xCCF59E0B.toInt(), 2)
+            alertBadgeView.setTextColor(0xFFFFE4A3.toInt())
+            alertTitleView.text = alert.title
+            alertPrimaryBtn.text = if (alert.ringing) "停止" else "閉じる"
+            alertPrimaryBtn.setTextColor(0xFF240D14.toInt())
+            alertPrimaryBtn.background = roundedBg(0xFFFA686D.toInt(), 36f)
+            alertSnoozeBtn.text = "+${alert.snoozeMinutesDefault}分延長"
+            alertTalkBtn.visibility = View.GONE
+            alertHintView.text = if (alert.ringing) {
+                "画面のどこかをタップ・音量ボタン・または「Hey Muse」で停止"
+            } else {
+                "画面タップまたは音量ボタンで閉じられます"
+            }
+        } else {
+            alertBadgeView.text = "🔔 リマインダー"
+            alertBadgeView.background = roundedBg(0x2B9AF4E3, 26f, 0xBB9AF4E3.toInt(), 2)
+            alertBadgeView.setTextColor(mint)
+            alertTitleView.text = alert.title
+            alertSubtitleView.text = alert.body.ifEmpty {
+                AlertFormatters.formatTriggerTime(alert.startedAtEpochMs, SystemAlertClock.zoneId())
+            }
+            alertPrimaryBtn.text = "OK（閉じる）"
+            alertPrimaryBtn.setTextColor(ink)
+            alertPrimaryBtn.background = roundedBg(mint, 36f)
+            alertSnoozeBtn.text = "${alert.snoozeMinutesDefault}分後に再通知"
+            alertTalkBtn.visibility = View.VISIBLE
+            alertHintView.text = "音量ボタンでも閉じられます"
+        }
+    }
+
+    private fun updateLiveAlertViews(st: EchoMuseUiState) {
+        val nowElapsed = SystemAlertClock.elapsedMs()
+        val timers = st.alertSnapshot.timers
+        if (::standbyTimerChip.isInitialized) {
+            val next = timers.firstOrNull()
+            if (next != null) {
+                val rem = AlertFormatters.formatCountdown(next.remainingMs(nowElapsed))
+                val extra = if (timers.size > 1) " +${timers.size - 1}" else ""
+                standbyTimerLabel.text = "⏱ ${next.displayLabel}"
+                standbyTimerCountdown.text = "$rem$extra"
+                standbyTimerChip.visibility = View.VISIBLE
+                pinnedNoticeView.visibility = View.GONE
+            } else {
+                standbyTimerChip.visibility = View.GONE
+                pinnedNoticeView.visibility = View.VISIBLE
+            }
+        }
+        if (::standbyAlarmBadge.isInitialized) {
+            val next = st.alertSnapshot.nextAlarm
+            if (next != null) {
+                val enabledCount = st.alertSnapshot.alarms.count { it.enabled }
+                val extra = if (enabledCount > 1) " +${enabledCount - 1}" else ""
+                val text = "⏰ ${next.timeText}$extra"
+                if (standbyAlarmBadge.text.toString() != text) {
+                    standbyAlarmBadge.text = text
+                    standbyAlarmBadge.contentDescription =
+                        "次のアラーム ${next.timeText}（${next.repeatSummaryJa()}）。タップで一覧"
+                }
+                standbyAlarmBadge.visibility = View.VISIBLE
+            } else {
+                standbyAlarmBadge.visibility = View.GONE
+            }
+        }
+        val active = displayedAlert
+        if (::alertSubtitleView.isInitialized && active != null &&
+            (active.kind == AlertKind.TIMER || active.kind == AlertKind.ALARM || active.ringing)
+        ) {
+            val overdue = AlertFormatters.formatOverdue(nowElapsed - active.startedAtElapsedMs)
+            val base = active.body.ifEmpty { "時間になりました" }
+            alertSubtitleView.text = "$base   $overdue"
+        }
     }
 
     private fun renderStandby(st: EchoMuseUiState) {
