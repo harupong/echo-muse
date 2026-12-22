@@ -66,6 +66,7 @@ const paperBg = dataUri('img/paper.webp', 'image/webp');
 const clockBg = dataUri('img/clockbg.webp', 'image/webp');
 
 const symbolDefs = {
+ x: '<symbol id="x" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></symbol>',
  star: '<path id="star" d="M0-11Q1 0 9 0 0 1 0 11-1 1-9 0-1-1 0-11Z"/>',
  spark: '<symbol id="spark" viewBox="0 0 24 24"><path d="M10 4c1 6 2.2 7.3 8 8.5-5.8.9-7 2.5-8 8.5-1-6-2.2-7.6-8-8.5C7.8 11.3 9 10 10 4ZM19 2v6m-3-3h6"/></symbol>',
  arrow: '<symbol id="arrow" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>',
@@ -140,7 +141,9 @@ function expandPictures(html) {
 }
 
 async function page(path, title, description, content, { cssKeys, jsKey = null, note }) {
- const expanded = expandPictures(content);
+ const shareUrl = 'https://x.com/intent/post?' + new URLSearchParams({ text: title, url: origin + path });
+ const share = `<a class="share" href="${escape(shareUrl)}" target="_blank" rel="noopener noreferrer" aria-label="Xで共有（新しいタブで開く）">${icon('x')}で共有</a>`;
+ const expanded = expandPictures(content).replace('{{share}}', share);
  const rawCss = cssKeys.map(k => cssSections[k]).join('\n')
   .replaceAll('{{paperBg}}', paperBg)
   .replaceAll('{{clockBg}}', clockBg);
@@ -174,9 +177,9 @@ function article(n) {
  const refs = n.commits?.map(sha => `<a href="${commitUrl(sha)}">${sha.slice(0, 7)}</a>`).join('、');
  return `<main id="detail">
  <div class="paper"><div class="wrap">
- <a class="back" href="/#updates">${icon('arrow')}更新履歴に戻る</a>
- <button class="jump">プロンプトへ ↓</button>
+ <div class="note-nav"><a class="back" href="/#updates">${icon('arrow')}更新履歴に戻る</a>{{share}}</div>
  <div class="headline">${thumb(n)}<div>${meta(n)}<h1 tabindex="-1">${n.title}</h1></div></div>
+ <button class="action jump">${icon('spark')}AI用プロンプトを見る${icon('next')}</button>
  </div></div>
  <div class="columns wrap">
    <div class="content">${n.body}${refs ? `<p class="references">変更の記録（GitHub）　${refs}</p>` : ''}</div>

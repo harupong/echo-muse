@@ -5,7 +5,7 @@
 // kind は絞り込み、summary は一覧、body は本文のHTML、task は記事ごとの適用指示。
 export const updates = [
  {
- id:'muse-gadget-android-sdk',
+ id:'muse-gadget-android',
  date:'2026-12-22T06:28:05+09:00',
  commits:[
   '7d87cbcf364b1510db5992eb80c63ab96cba0765',
@@ -14,13 +14,13 @@ export const updates = [
  picture:'#blocks',
  kind:'改善',
  title:'Muse との通信部分を共通配布にし、手元の更新を手軽に',
- summary:'Muse 側の変更で通信が不安定になったり接続できなくなったりした際、これまでは各自で通信プログラムを直す必要がありましたが、今後は Echo Muse 側で開発・検証した部品を配布します。手元で開発コストをかけずに、番号を書き換えるだけで対応できます。',
- body:`<p>Meta の AI「Muse」は日々アップデートされており、通信の仕組みが変わったときに通信が不安定になったり、接続できなくなったりする可能性があります。これまではそうした対応が必要になった際、Echo Muse を使っている皆さんがそれぞれの手元で複雑な通信プログラムを直して取り込む必要がありました。</p>
+ summary:'Muse の通信の仕組みが変わって接続できなくなったり、セキュリティホールが見つかったりした場合に備え、Echo Muse で検証した通信部品を配布します。重要な更新が出たときは、Muse から理由と更新手順を受け取れます。',
+ body:`<p>Meta の AI「Muse」は日々アップデートされており、通信の仕組みが変わって接続できなくなったり、場合によってはセキュリティホールが発見される可能性があります。これまでは、こうした問題に対応するために、Echo Muse を使う皆さんがそれぞれ手元の通信プログラムを修正する必要がありました。</p>
  <p>今回から、Muse との接続・通話・「Hey Muse」の呼びかけ検知といった通信プログラムの開発と検証は Echo Muse 側でまとめて請け負い、完成した部品として配布する形に切り替えました。</p>
  <h2>手間をかけずに最新の Muse へ対応</h2>
- <p>一度この変更を取り込んでおけば、今後 Muse 側の変更への対応が必要になったときや新しい機能を取り入れたいときも、手元の AI に複雑な開発や手直しをさせる必要はありません。配布された新しい部品の番号に切り替えるだけで、手軽に更新できます。画面のデザインや独自の機能など、自分の作りたいことだけに集中できます。</p>
+ <p>一度この変更を取り込めば、通信の仕組みの変更やセキュリティホールの修正に対応するときも、手元で通信プログラムを書き直す手間を省けます。通常は部品のバージョン番号を変更して再ビルドするだけです。追加の作業が必要な場合は、該当する開発ノートの手順に沿って更新できます。</p>
  <h2>大事な更新が出たときだけ Muse がお知らせ</h2>
- <p>セキュリティに関わる修正や、そのまま使い続けるとつながりにくくなる変更が出たときだけ、Muse から更新のお知らせを受け取れるようにしました。普段の細かな改善のたびに通知が届くことはありません。</p>
+ <p>通信の仕組みが変わって接続できなくなるのを防ぐ更新や、セキュリティホールを修正する更新が出たときに、Muse が理由と更新手順をお知らせします。普段の細かな改善のたびに通知が届くことはありません。</p>
  <p>この記事の「AI用プロンプト」をお使いの AI に貼り付けて反映すると、最後に <a href="https://muse.ai/" target="_blank" rel="noopener">muse.ai</a> へ送る案内文が表示されます。一度だけ Muse に伝えておけば、あとは毎日自動でチェックしてくれます。</p>
  <h2>そのほかの改善とご注意</h2>
  <p>Muse が用意した短い効果音や通知音を Echo のスピーカーから鳴らせるようになりました。また、一般的な Android タブレットやスマートフォン向けの部品も同梱しています。</p>
@@ -28,15 +28,18 @@ export const updates = [
  <p>古いバージョンから更新したあと画面に「未ペアリング」と出た場合は、スマートフォンの Muse アプリからもう一度ペアリングし直してください。</p></blockquote>
  <h2>動作確認の範囲</h2>
  <p>Echo Show 5（第2世代 / LineageOS 18.1）実機で、ペアリング、「Hey Muse」の呼びかけとミュート切り替え、音声通話、効果音の再生、音量や音楽などの音声操作、および重要な更新が出たときの Muse からの通知（チャットと待機画面への表示）が動くことを確認済みです。Echo Show 5 以外の端末での実機動作は未確認です。</p>`,
- task:`Echo Muse の通信・通話・ウェイクワード実装を JitPack の muse-gadget-android（v0.1.0）へ移行し、sound.play・両 ABI 同梱・echomuse.health での sdk_version 公開に対応してください。手元で加えている UI・キャラクター演出・独自コマンド等のカスタマイズは維持してください。
-・settings.gradle.kts に com.github.nuitsjp.muse-gadget-android グループ限定の JitPack リポジトリを追加し、app/build.gradle.kts で val museGadgetSdkVersion = "v0.1.0" を定義して media-rtc:$museGadgetSdkVersion・wakeword:$museGadgetSdkVersion・kotlinx-coroutines-*:1.11.0 へ切り替えてください。android.buildFeatures.buildConfig = true と defaultConfig の buildConfigField("String", "MUSE_GADGET_SDK_VERSION", "\\"$museGadgetSdkVersion\\"") を設定し、ndk.abiFilters、直接の okhttp / bcprov 依存、interopClasspath タスクは削除してください。
+ firstStep:'最初に https://api.github.com/repos/nuitsjp/muse-gadget-android/releases/latest で muse-gadget-android の最新正式版を確認し、tag_name を導入するバージョンとして記録してください。最新正式版を確認できない場合は、変更を始めずに理由を報告してください。',
+ task:`Echo Muse の通信・通話・ウェイクワードに、確認した muse-gadget-android の最新正式版を JitPack から導入してください。すでに SDK を利用している場合も、手元の版が古ければ更新してください。導入前に対象のリリースと途中の未適用リリースの移行手順を読み、通信の仕組みの変更による接続への影響と、セキュリティホールの修正内容を確認してください。upgrade が "see_echo_muse_notes" の場合は https://echo-muse.dev/ の該当する開発ノートも確認してください。関連コミットや以下の手順と最新版の API に違いがあれば、最新版に合わせてください。
+・sound.play・両 ABI 同梱・echomuse.health での sdk_version 公開に対応してください。手元で加えている UI・キャラクター演出・独自コマンド等のカスタマイズは維持してください。
+・settings.gradle.kts に com.github.nuitsjp.muse-gadget-android グループ限定の JitPack リポジトリを追加し、app/build.gradle.kts の val museGadgetSdkVersion に確認した tag_name をそのまま文字列で設定してください。media-rtc:$museGadgetSdkVersion・wakeword:$museGadgetSdkVersion・kotlinx-coroutines-*:1.11.0 へ切り替えてください。android.buildFeatures.buildConfig = true と defaultConfig の buildConfigField("String", "MUSE_GADGET_SDK_VERSION", "\\"$museGadgetSdkVersion\\"") を設定し、ndk.abiFilters、直接の okhttp / bcprov 依存、interopClasspath タスクは削除してください。
 ・app/src/main/java/jp/nuits/echomuse/{ble,protocol,rtc,video,wakeword}、jniLibs、native/、scripts/build_{opus,wakeword}.py、tools/interop/、upstream/、.agents/skills/muse-upstream-sync/、app/src/test/java/jp/nuits/echomuse/protocol/、app/src/test/resources/vectors/、mise.toml を削除し、AndroidAudioEngine.kt からは AndroidPcm24kTrack のみを削除してください。
 ・EchoMuseService.kt・CommandPermissions.kt・MediaControls.kt・MainActivity.kt を jp.nuits.muse.* API へ適合させてください。SavedPairing.pairingId、GadgetStateStore.refresh / wake / crashReports、AndroidPcm24kTrack.close()、委譲ラッパー（runtimeSoundPlayer）経由の AndroidSoundPlayer と soundPlayCommand（close() 後も CLOSED で固定せず再生成し、音声通話開始・制御セッション終了・アンペアリング・サービス終了時に停止）、Command / Parameter / JsonType / CommandFailure 契約への移行を行い、device.health を echomuse.health へ改名して応答 JSON に sdk_version（BuildConfig.MUSE_GADGET_SDK_VERSION）を含め、DEVICE_GUIDE_MD を 4,096 バイト以内で更新してください。旧 pairing.json 向けの自動補完フォールバックは実装しないでください。
 ・手元で独自コマンドを追加している場合は、system. / file. / device. / link. の予約プレフィックスを避けた名前と Parameter / JsonType で jp.nuits.muse.protocol.Command を定義し、成功時は結果ペイロードの JSONObject のみを返し（SDK が {"ok": true, "payload": ...} で包みます）、失敗時は CommandFailure(code, message, payload) を送出する形へ書き換えてください。
 ・CommandPermissions.Pending.retry が設定画面復帰後の CommandFailure（permission_required、unpaired、no_active_media_session、その他）を従来の日本語メッセージにマッピングすることを CommandPermissionsTest.kt で、コマンド登録一覧・echomuse.health の sdk_version（^v\\d+\\.\\d+\\.\\d+$）・CommandFailure 契約・SoundPlayer の close 後復帰を DeviceControlsTest.kt で検証してください。
 ・.\\gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleRelease を実行し、Release APK 内に arm64-v8a / armeabi-v7a の libmuse_opus.so・libmuse_wakeword.so 計4ファイルが含まれることを確認してください。
+・media-rtc と wakeword の両方が確認した最新正式版でビルドされたことを確認し、導入したバージョンとリリースの URL を報告してください。
 ・実装が既に適用済みの場合も含め、作業完了時の報告の最後に、新しい APK を実機へ入れたあと https://muse.ai/ のチャットへ一度だけ貼り付けて定期確認を登録するための以下の依頼文を、そのままコピーできる形で利用者に提示してください。
-  「1日1回、Echo Muse が接続中のときに echomuse.health で現在の sdk_version を確認し、https://api.github.com/repos/nuitsjp/muse-gadget-android/releases?per_page=20 の公開リリース（draft・prerelease を除く）から現在の sdk_version より新しい SemVer リリースをすべて調べてください。各リリース本文の <!-- muse-gadget-release-meta --> 直後の JSON ブロックを読み、未適用のリリースの中に notify: true（reasons に security または protocol_compatibility を含む重要な更新）が1件でも含まれるときだけ、最新バージョン番号・summary_ja の理由・更新手順（未適用リリースに upgrade: "see_echo_muse_notes" が含まれれば https://echo-muse.dev/ の開発ノートのプロンプト適用、すべて "version_bump_only" なら app/build.gradle.kts の museGadgetSdkVersion 書き換えと再ビルド）をチャットと display.card で一度だけ知らせてください。Echo Muse が未接続のときや、notify: true の更新がない通常のアップデート時は一切通知しないでください。同じ最新バージョンについて重複通知もしないでください。登録とあわせて、今すぐ初回の確認も実行してください。」`
+  「1日1回、Echo Muse が接続中のときに echomuse.health で現在の sdk_version を確認し、https://api.github.com/repos/nuitsjp/muse-gadget-android/releases?per_page=20 の公開リリース（draft・prerelease を除く）から現在の sdk_version より新しい SemVer リリースをすべて調べてください。各リリース本文の <!-- muse-gadget-release-meta --> 直後の JSON ブロックを読み、未適用のリリースの中に notify: true（reasons に protocol_compatibility または security を含む重要な更新）が1件でも含まれるときだけ、最新バージョン番号・summary_ja に基づく更新理由（通信の仕組みが変わって接続できなくなるおそれ、セキュリティホールの修正など、該当する内容）・更新手順（未適用リリースに upgrade: "see_echo_muse_notes" が含まれれば https://echo-muse.dev/ の開発ノートのプロンプト適用、すべて "version_bump_only" なら app/build.gradle.kts の museGadgetSdkVersion 書き換えと再ビルド）をチャットと display.card で一度だけ知らせてください。Echo Muse が未接続のときや、notify: true の更新がない通常のアップデート時は一切通知しないでください。同じ最新バージョンについて重複通知もしないでください。登録とあわせて、今すぐ初回の確認も実行してください。」`
  },
  {
  id:'pairing-switch',
@@ -121,7 +124,7 @@ export function promptFor(n){
 ${n.commits.map(commitUrl).join('\n')}
 
 ` : '';
- return `Echo Muse（Echo Show 5 第2世代、LineageOS 18.1）の「${n.title}」について、手元のコードとテストを確認し、未適用の部分だけを実装してください。既存のカスタマイズは維持し、適用済みなら変更は不要です。
+ return `Echo Muse（Echo Show）の「${n.title}」について、${n.firstStep ?? ''}手元のコードとテストを確認し、未適用の部分だけを実装してください。既存のカスタマイズは維持し、適用済みなら変更は不要です。
 
 ${references}${n.task}
 

@@ -5,8 +5,11 @@
     <div class="eyebrow">{{label}}</div>
     <h1>みんなの{{category}}</h1>
     <p>{{description}}</p>
-    <button class="primary" id="add" hidden disabled aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>{{category}}を投稿する</button>
-    <a class="primary" id="join" href="/auth/x/login?next=%2F{{key}}">Xでログインして投稿する<span aria-hidden="true">→</span></a>
+    <div class="hero-actions">
+     <button class="primary" id="add" hidden disabled aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>{{category}}を投稿する</button>
+     <a class="primary" id="join" href="/auth/x/login?next=%2F{{key}}">Xでログインして投稿する<span aria-hidden="true">→</span></a>
+     {{share}}
+    </div>
    </div>
    {{art}}
   </div>
