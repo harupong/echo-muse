@@ -59,6 +59,10 @@ nav{gap:clamp(16px,2vw,30px);font-size:14px;font-weight:600}
 h2{font-size:clamp(26px,2.35vw,34px);letter-spacing:-.04em;line-height:1.4}
 .action{border-radius:999px;font-size:14px;font-weight:650;padding:10px 19px;color:var(--accent);background:var(--pale);min-height:44px}
 .action:hover{background:#d7e6da;color:#104639}
+.hero-actions{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+.share{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:42px;padding:7px 16px;border:1px solid #1f302d40;border-radius:999px;background:#fffdf9e6;color:var(--ink);font-size:14px;font-weight:600;white-space:nowrap}
+.share .icon{width:16px;height:16px}
+.share:hover{color:white;background:var(--ink)}
 footer{border-top:1px solid var(--line);padding:24px 0 32px;color:var(--muted);font-size:13px;content-visibility:auto;contain-intrinsic-size:auto 80px}
 footer .wrap{gap:26px;flex-wrap:wrap}
 footer span{margin-right:auto}
@@ -145,6 +149,7 @@ footer span{margin-right:auto}
 @media(min-width:1641px){.notebook .room{mask-image:linear-gradient(90deg,transparent,#000 34% 94%,transparent)}}
 .notebook h1{white-space:nowrap;font-size:min(4.05vw,55px);letter-spacing:-.055em}
 .intro p{margin-top:18px;font-size:clamp(14px,1.25vw,17px);line-height:1.95}
+.intro .share{margin-top:18px}
 .updates{padding:46px 0 68px;content-visibility:auto;contain-intrinsic-size:auto 620px}
 .sectionhead,.filters{display:flex;align-items:center}
 .sectionhead{justify-content:space-between;padding-bottom:20px;border-bottom:1px solid var(--line);gap:14px;flex-wrap:wrap}
@@ -182,9 +187,10 @@ h3{font-size:clamp(20px,1.75vw,25px);letter-spacing:-.03em;line-height:1.45;marg
 @media(max-width:380px){.filters button{padding:6px 8px}.sectionhead{gap:6px}}
 
 /* @section detail */
-.back,.jump{display:inline-flex;align-items:center;gap:7px;font-weight:600;font-size:14px;color:var(--accent)}
+.note-nav{display:flex;align-items:center;justify-content:space-between}
+.back{display:inline-flex;align-items:center;gap:7px;font-weight:600;font-size:14px;color:var(--accent);min-height:42px}
 .back .icon{width:16px;transform:rotate(180deg)}
-.back:hover,.jump:hover{text-decoration:underline}
+.back:hover{text-decoration:underline}
 #detail{padding-bottom:60px}
 #detail .paper{padding-top:30px}
 .headline{display:flex;align-items:center;gap:24px;padding:26px 0 44px}
@@ -225,13 +231,16 @@ h3{font-size:clamp(20px,1.75vw,25px);letter-spacing:-.03em;line-height:1.45;marg
 .prompt .feedback:not(:empty){font-size:14px;color:var(--muted);margin-top:12px}
 @media(max-width:900px){
  .columns{grid-template-columns:1fr;gap:30px}
- .jump{display:inline-flex;margin-left:20px}
+ #detail .paper{padding-block:16px 24px}
+ .headline{padding:20px 0 24px}
+ .jump{display:flex;width:100%;min-height:48px;font-size:15px;background:var(--accent);color:white}
+ .jump:hover{background:#104639;color:white}
+ .jump .icon:last-child{transform:rotate(90deg);margin-left:4px}
  .prompt textarea{font-size:16px}
 }
 @media(max-width:660px){
  #detail{padding-bottom:36px}
- #detail .paper{padding-top:21px}
- .headline{gap:14px;padding:21px 0 24px}
+ .headline{gap:14px}
  .headline .thumb{width:62px}
  .headline h1{font-size:22px;margin-top:6px}
  .columns{margin-top:22px}
@@ -263,7 +272,8 @@ h3{font-size:clamp(20px,1.75vw,25px);letter-spacing:-.03em;line-height:1.45;marg
 .notice{margin:12px 0 38px;display:flex;align-items:flex-start;gap:12px;padding:16px 20px;border-radius:14px;background:#faefdb}
 .notice .icon{color:#a35a00;margin-top:4px}
 .notice p{font-size:14px;color:#614017}
-.device-jump{display:inline-block;font-size:14px;margin-top:8px}
+.device-head .hero-actions{margin-top:12px;column-gap:20px}
+.device-jump{font-size:14px}
 .device-list{margin-bottom:42px}
 .device-list h2{font-size:clamp(22px,2vw,29px);margin-bottom:10px;scroll-margin-top:20px;text-wrap:balance}
 .device-list p+p{margin-top:6px}
@@ -378,7 +388,8 @@ h3{font-size:clamp(20px,1.75vw,25px);letter-spacing:-.03em;line-height:1.45;marg
 .board-head svg:not(.icon){width:100%;height:auto}
 .board-head h1{font-size:clamp(32px,3.7vw,49px);line-height:1.32;margin-bottom:14px}
 .board-head p{font-size:15px;line-height:1.9;color:var(--muted)}
-.board-head .primary{width:fit-content;gap:10px;background:var(--ink);margin-top:20px;padding:11px 21px}
+.board-head .hero-actions{margin-top:20px}
+.board-head .primary{width:fit-content;gap:10px;background:var(--ink);padding:11px 21px}
 .board-head .primary:hover{background:var(--accent)}
 .board-body{padding-block:38px 64px}
 .toolbar{padding-bottom:22px;border-bottom:1px solid var(--line)}
