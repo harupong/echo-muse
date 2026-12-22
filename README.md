@@ -6,7 +6,7 @@ Amazon Echo Show 5（第2世代 / `C76N8S` / コードネーム `cronos`、Linea
 
 ## 構成
 
-Muse Gadget プロトコル（BLE Community Pairing v5、`Noise_XX_25519_AESGCM_SHA256` 多重化トランスポート、Device API、リアルタイム音声／動画通話、公式アバター同期、`sound.play` MP3 再生、MediaCodec H.264 デコーダー）および「Hey Muse」ウェイクワードエンジン（`libmuse_opus.so` / `libmuse_wakeword.so`、`arm64-v8a`・`armeabi-v7a` 両 ABI 同梱）は、JitPack 経由で [`muse-gadget-android`](https://github.com/nuitsjp/muse-gadget-android) の `media-rtc` / `wakeword` モジュールを利用します。
+Muse Gadget プロトコル（BLE Community Pairing v5、`Noise_XX_25519_AESGCM_SHA256` 多重化トランスポート、Device API、リアルタイム音声／動画通話、公式アバター同期、`sound.play` MP3 再生、MediaCodec H.264 デコーダー）および「Hey Muse」ウェイクワードエンジン（`libmuse_opus.so` / `libmuse_wakeword.so`、`arm64-v8a`・`armeabi-v7a` 両 ABI 同梱）は、JitPack 経由で [`muse-gadget-android`](https://github.com/harupong/muse-gadget-android) の `media-rtc` / `wakeword` モジュールを利用します。
 
 | パス | 役割 |
 | --- | --- |
@@ -21,14 +21,14 @@ Muse Gadget プロトコル（BLE Community Pairing v5、`Noise_XX_25519_AESGCM_
 
 ## ビルドとテスト
 
-`app/build.gradle.kts` で JitPack 上の `com.github.nuitsjp.muse-gadget-android:media-rtc` および `wakeword`（`arm64-v8a` / `armeabi-v7a` 両 ABI 同梱）を参照しているため、Android NDK によるローカルネイティブビルドなしで単体テストと APK ビルドを実行できます。日本語ウェイクワードの `libchibi_wakeword.so` はビルド済みのものを Git に含めています。cronos 向けの `armeabi-v7a` しかないため、APK には `armeabi-v7a` のライブラリだけを入れます。
+`app/build.gradle.kts` で JitPack 上の `com.github.harupong.muse-gadget-android:media-rtc` および `wakeword`（`arm64-v8a` / `armeabi-v7a` 両 ABI 同梱）を参照しているため、Android NDK によるローカルネイティブビルドなしで単体テストと APK ビルドを実行できます。日本語ウェイクワードの `libchibi_wakeword.so` はビルド済みのものを Git に含めています。cronos 向けの `armeabi-v7a` しかないため、APK には `armeabi-v7a` のライブラリだけを入れます。
 
 ```powershell
 .\gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
 adb install -r app\build\outputs\apk\debug\app-debug.apk
 ```
 
-プロトコル実装やネイティブライブラリ（`libmuse_wakeword.so` / `libmuse_opus.so`）の更新・相互運用テストは [`nuitsjp/muse-gadget-android`](https://github.com/nuitsjp/muse-gadget-android) リポジトリー側で行い、公開タグを `app/build.gradle.kts` で参照します。
+プロトコル実装やネイティブライブラリ（`libmuse_wakeword.so` / `libmuse_opus.so`）の更新・相互運用テストは [`harupong/muse-gadget-android`](https://github.com/harupong/muse-gadget-android) リポジトリー側で行い、公開タグを `app/build.gradle.kts` で参照します。
 
 ## 初回セットアップ（Muse アプリとのペアリング）
 
@@ -84,4 +84,4 @@ adb shell am broadcast -a jp.nuits.echomuse.ACTION_SET_WAKEWORD -n jp.nuits.echo
 
 ## ライセンス
 
-本リポジトリーのコードは [MIT License](LICENSE) の下で公開されています。[`muse-gadget-android`](https://github.com/nuitsjp/muse-gadget-android) 経由で組み込まれるネイティブライブラリおよび依存ライブラリの著作権表示・ライセンス条件については [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
+本リポジトリーのコードは [MIT License](LICENSE) の下で公開されています。[`muse-gadget-android`](https://github.com/harupong/muse-gadget-android) 経由で組み込まれるネイティブライブラリおよび依存ライブラリの著作権表示・ライセンス条件については [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。

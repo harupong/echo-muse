@@ -1296,7 +1296,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     }
                 }
 
-                val silenceTimer = CallSilenceTimer { seconds ->
+                val useVideoCall = _state.value.videoCallEnabled
+                val silenceTimer = CallSilenceTimer(
+                    replyMs = if (useVideoCall) CallSilenceTimer.VIDEO_REPLY_MS else CallSilenceTimer.REPLY_MS,
+                ) { seconds ->
                     if (isCallGenActive(callGen)) {
                         _state.update { if (isCallGenActive(callGen)) it.copy(hangupSeconds = seconds) else it }
                         Log.i(TAG, "Silence countdown: $seconds")
@@ -1393,7 +1396,6 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         },
                     )
 
-                val useVideoCall = _state.value.videoCallEnabled
                 h264Decoder.resetSession()
 
                 suspend fun runOnSession(session: LinkSession, usedPrewarmed: Boolean) {
@@ -1666,6 +1668,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
 
         if (wasActive) {
+            Log.i(TAG, "Call ended locally: $reason")
             audioCoordinator.onCallEnded()
             if (playEndChime) {
                 EarconPlayer.playEndChime()

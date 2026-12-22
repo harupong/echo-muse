@@ -111,7 +111,7 @@ class DeviceControlsTest {
     @Test fun healthReportsValidSdkVersionTag() {
         val health = EchoMuseRuntime.executeDeviceCommand("echomuse.health", JSONObject())
         val sdkVersion = health.getString("sdk_version")
-        assertTrue("Expected v-prefixed SemVer tag, got $sdkVersion", Regex("^v\\d+\\.\\d+\\.\\d+$").matches(sdkVersion))
+        assertTrue("Expected v-prefixed SemVer or fork tag, got $sdkVersion", Regex("^v\\d+\\.\\d+\\.\\d+(-fork\\.\\d+)?$").matches(sdkVersion))
         assertTrue(health.has("uptime_seconds"))
         assertTrue(health.has("jvm_used_mb"))
         assertTrue(health.has("wake_word_enabled"))

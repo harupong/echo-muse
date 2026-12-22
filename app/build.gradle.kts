@@ -2,7 +2,7 @@ plugins {
     id("com.android.application")
 }
 
-val museGadgetSdkVersion = "v0.1.0"
+val museGadgetSdkVersion = "v0.1.0-fork.1"
 
 // The chibi-asr model (18 MB) is not in Git. With one of these files present it goes into the APK;
 // without it the app builds as well and listens for "Hey Muse".
@@ -96,8 +96,8 @@ android {
 dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
-    implementation("com.github.nuitsjp.muse-gadget-android:media-rtc:$museGadgetSdkVersion")
-    implementation("com.github.nuitsjp.muse-gadget-android:wakeword:$museGadgetSdkVersion")
+    implementation("com.github.harupong.muse-gadget-android:media-rtc:$museGadgetSdkVersion")
+    implementation("com.github.harupong.muse-gadget-android:wakeword:$museGadgetSdkVersion")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

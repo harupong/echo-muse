@@ -1,7 +1,13 @@
 # Echo Muse が利用する Gadget SDK の範囲
 
-Meta の `muse-gadget-sdk` に対する仕様追随、公式テストベクター・Python 実装との相互運用検証、および `libmuse_opus.so` / `libmuse_wakeword.so` のビルドは [`nuitsjp/muse-gadget-android`](https://github.com/nuitsjp/muse-gadget-android) リポジトリ側で行う。
-`echo-muse` は `settings.gradle.kts` で `com.github.nuitsjp.muse-gadget-android` グループに限定した JitPack リポジトリを宣言し、`app/build.gradle.kts` から `media-rtc`（`core` を推移的に含む）と `wakeword` のバージョンを指定して取り込む。
+Meta の `muse-gadget-sdk` に対する仕様追随、公式テストベクター・Python 実装との相互運用検証、および `libmuse_opus.so` / `libmuse_wakeword.so` のビルドは [`harupong/muse-gadget-android`](https://github.com/harupong/muse-gadget-android) リポジトリ側で行う。
+`echo-muse` は `settings.gradle.kts` で `com.github.harupong.muse-gadget-android` グループに限定した JitPack リポジトリを宣言し、`app/build.gradle.kts` から `media-rtc`（`core` を推移的に含む）と `wakeword` のバージョンを指定して取り込む。
+
+`harupong/muse-gadget-android` は [`nuitsjp/muse-gadget-android`](https://github.com/nuitsjp/muse-gadget-android) のフォークで、`v0.1.0-fork.1` では次の変更を加えている。元の SDK ではこれらの値を変更できず、通話クラスも継承できないため、アプリ内に複製せずフォークで管理する。
+
+- 音声通話は、返答後5秒または質問後10秒の無音で終了し、残り3秒を表示する。ビデオ通話は処理中かどうかを判別できないため15秒とする。
+- 応答中のままサーバーからの受信と再生が25秒止まった場合は、その状態を解除して無音の計時を始める。通話の終了理由と状態は、会話の内容を含めずログタグ `EchoMuseVoiceCall` に出力する。
+- BLE ペアリングの途中でスマートフォンが切断した場合は、再接続を促す文を表示する。
 
 ## 対象
 
