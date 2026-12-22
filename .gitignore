@@ -1,5 +1,6 @@
 /backups/
 /downloads/
+/site/node_modules/
 .gradle/
 build/
 app/build/
