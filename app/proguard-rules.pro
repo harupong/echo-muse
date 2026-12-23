@@ -5,3 +5,8 @@
 -keep class jp.nuits.echomuse.wakeword.ChibiWakeWordNative {
     native <methods>;
 }
+
+# libchibi_tts.so likewise (Java_jp_nuits_echomuse_tts_ChibiTtsNative_*).
+-keep class jp.nuits.echomuse.tts.ChibiTtsNative {
+    native <methods>;
+}

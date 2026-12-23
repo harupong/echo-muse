@@ -82,6 +82,7 @@ import jp.nuits.echomuse.service.ScreenStage
 import jp.nuits.echomuse.service.allowsStandbyMotion
 import jp.nuits.echomuse.wakeword.LocalTimerCommand
 import jp.nuits.echomuse.service.showsSuspendedNotice
+import jp.nuits.echomuse.tts.TtsModelState
 import jp.nuits.echomuse.wakeword.KanaSensitivity
 import jp.nuits.echomuse.wakeword.WakeWordEngineType
 import jp.nuits.echomuse.wakeword.WakeWordKana
@@ -414,6 +415,12 @@ class MainActivity : Activity() {
     private lateinit var wakeFollowBtn: TextView
     private lateinit var sensitivityRow: View
     private lateinit var kanaSensitivityRow: View
+    private lateinit var localTtsSwitch: android.widget.Switch
+    private lateinit var localTtsRow: View
+    private lateinit var localTtsStatus: TextView
+    private lateinit var localTtsDownloadBtn: TextView
+    private lateinit var showLocalVoices: (List<String>) -> Unit
+    private var localVoiceButtons: Map<String, TextView> = emptyMap()
     private lateinit var kanaSensitivityButtons: Map<KanaSensitivity, TextView>
     private lateinit var modeButtons: List<TextView>
     private lateinit var sensitivityButtons: Map<WakeSensitivity, TextView>
@@ -789,6 +796,7 @@ class MainActivity : Activity() {
         place(roundButton(R.drawable.ic_gear, "設定") {
             renderSettings(EchoMuseRuntime.state.value)
             settingsOverlay.visibility = View.VISIBLE
+            EchoMuseRuntime.refreshTtsModels()
         }, 866, 24, 54, 54)
         suspendedTimerBtn = label("タイマー", 20, true).apply {
             background = roundedBg(0x12FFFFFF, 27f, 0x2BFFFFFF, 1)
@@ -837,6 +845,7 @@ class MainActivity : Activity() {
             walk.stop()
             renderSettings(EchoMuseRuntime.state.value)
             settingsOverlay.visibility = View.VISIBLE
+            EchoMuseRuntime.refreshTtsModels()
         }
         panel.place(gear, 424, 28, 54, 54)
         val clock = FrameLayout(context).apply {
@@ -1329,6 +1338,28 @@ class MainActivity : Activity() {
             KanaSensitivity.HIGH to "高").mapValues { (level, name) ->
             kanaSensitivity.option(name) {
                 EchoMuseRuntime.updateWakeWordSettings { it.copy(kanaSensitivity = level) }
+            }
+        }
+        localTtsSwitch = android.widget.Switch(context).apply {
+            contentDescription = "Muse の声を本体の声に替える"
+            thumbTintList = wakeSwitch.thumbTintList
+            switchMinWidth = 70
+            setOnClickListener { EchoMuseRuntime.updateLocalTtsSettings { it.copy(enabled = isChecked) } }
+        }
+        row("Muse の声を本体の声に替える（音声通話）").addView(localTtsSwitch, 80, 60)
+        val voices = row("")
+        localTtsRow = voices
+        localTtsStatus = (voices.getChildAt(0) as TextView).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, 18f)
+            setTextColor(0xFFB4C1DF.toInt())
+            maxLines = 3
+        }
+        localTtsDownloadBtn = voices.option("ダウンロード（約10MB）") { EchoMuseRuntime.downloadTtsModels() }
+        // The voices are those of the model in place, so their buttons come and go with it.
+        showLocalVoices = { names ->
+            localVoiceButtons.values.forEach(voices::removeView)
+            localVoiceButtons = names.associateWith { name ->
+                voices.option(name) { EchoMuseRuntime.updateLocalTtsSettings { it.copy(voice = name) } }
             }
         }
         val pairing = row("Bluetooth ペアリング")
@@ -2220,6 +2251,14 @@ class MainActivity : Activity() {
         kanaSensitivityButtons.forEach { (level, button) ->
             button.selectOption(level == st.wakeWord.settings.kanaSensitivity)
         }
+        val tts = st.localTts
+        localTtsSwitch.isChecked = tts.settings.enabled
+        localTtsRow.visibility = if (tts.settings.enabled) View.VISIBLE else View.GONE
+        localTtsStatus.text = tts.describe()
+        localTtsStatus.setTextColor(if (tts.models is TtsModelState.Missing || tts.models is TtsModelState.Failed) 0xFFFBBF24.toInt() else 0xFFB4C1DF.toInt())
+        localTtsDownloadBtn.visibility = if (tts.canDownload) View.VISIBLE else View.GONE
+        if (localVoiceButtons.keys.toList() != tts.voices) showLocalVoices(tts.voices)
+        localVoiceButtons.forEach { (name, button) -> button.selectOption(name == tts.voice) }
         modeButtons.forEachIndexed { i, button -> button.selectOption((i == 1) == st.videoCallEnabled) }
         tokenStatus.text = if (st.hasSdkToken) "登録済み" else "未登録"
         pairStatus.text = st.bleName + " ・ " + if (st.isPaired) st.linkStatusText else "未接続"
