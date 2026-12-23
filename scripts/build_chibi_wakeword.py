@@ -19,13 +19,12 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from build_wakeword import find_ndk_bin
+from ndk import find_ndk_bin
 
 ROOT = Path(__file__).resolve().parents[1]
 CRATE = ROOT / "native" / "chibi_wakeword"
 BENCH = ROOT / "downloads" / "chibi-bench"
 WORK = ROOT / "downloads" / "chibi-wakeword"
-RUNTIME = WORK / "chibi-runtime"
 TARGET_DIR = WORK / "target"
 OUT = ROOT / "app" / "src" / "main" / "jniLibs" / "armeabi-v7a" / "libchibi_wakeword.so"
 
@@ -50,7 +49,7 @@ def run(cmd: list[str | Path], **kwargs) -> str:
     return res.stdout
 
 
-def rust_env() -> dict[str, str]:
+def rust_env(target_dir: Path = TARGET_DIR) -> dict[str, str]:
     """The environment with the pinned Rust: the one under downloads/chibi-bench if it is there, else the one on PATH."""
     env = dict(os.environ)
     local = BENCH / "rust"
@@ -66,29 +65,30 @@ def rust_env() -> dict[str, str]:
     # Flags from outside would add to or replace the ones below.
     for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET"):
         env.pop(key, None)
-    env["CARGO_TARGET_DIR"] = str(TARGET_DIR)
+    env["CARGO_TARGET_DIR"] = str(target_dir)
     return env
 
 
-def prepare_runtime() -> None:
-    """The pinned commit with the patches applied, made anew when either has changed."""
+def prepare_runtime(work: Path = WORK, patches: list[Path] = PATCHES) -> None:
+    """The pinned commit with the patches applied, in work/chibi-runtime, made anew when either has changed."""
+    runtime = work / "chibi-runtime"
     digest = hashlib.sha256(RUNTIME_COMMIT.encode())
-    for patch in PATCHES:
+    for patch in patches:
         digest.update(patch.read_bytes())
-    stamp = WORK / "chibi-runtime.stamp"
-    if RUNTIME.is_dir() and stamp.is_file() and stamp.read_text() == digest.hexdigest():
+    stamp = work / "chibi-runtime.stamp"
+    if runtime.is_dir() and stamp.is_file() and stamp.read_text() == digest.hexdigest():
         return
     stamp.unlink(missing_ok=True)
-    if RUNTIME.exists():
-        shutil.rmtree(RUNTIME)
-    WORK.mkdir(parents=True, exist_ok=True)
+    if runtime.exists():
+        shutil.rmtree(runtime)
+    work.mkdir(parents=True, exist_ok=True)
     local = BENCH / "chibi-runtime"
     source = str(local) if (local / ".git").exists() else RUNTIME_URL
     print(f"Checking out chibi-runtime {RUNTIME_COMMIT[:12]} from {source} ...", flush=True)
-    run(["git", "clone", "--quiet", "--no-checkout", "-c", "core.autocrlf=false", source, RUNTIME])
-    run(["git", "-C", RUNTIME, "checkout", "--quiet", "--detach", RUNTIME_COMMIT])
-    for patch in PATCHES:
-        run(["git", "-C", RUNTIME, "apply", "--whitespace=nowarn", patch])
+    run(["git", "clone", "--quiet", "--no-checkout", "-c", "core.autocrlf=false", source, runtime])
+    run(["git", "-C", runtime, "checkout", "--quiet", "--detach", RUNTIME_COMMIT])
+    for patch in patches:
+        run(["git", "-C", runtime, "apply", "--whitespace=nowarn", patch])
     stamp.write_text(digest.hexdigest())
 
 
@@ -103,7 +103,7 @@ def test(env: dict[str, str]) -> None:
     subprocess.run(cmd, cwd=CRATE, env=env, check=True)
 
 
-def build(env: dict[str, str], ndk_bin: Path) -> Path:
+def build(env: dict[str, str], ndk_bin: Path, crate: Path = CRATE, lib: str = "libchibi_wakeword.so", extra: tuple[str, ...] = ()) -> Path:
     cargo_home = Path(env.get("CARGO_HOME", Path.home() / ".cargo"))
     flags = [
         # chibi-core's NEON code asks for neon and vfp4; +neon alone, without this CPU, builds the scalar code.
@@ -115,17 +115,18 @@ def build(env: dict[str, str], ndk_bin: Path) -> Path:
         # The last prefix that matches is used.
         f"--remap-path-prefix={ROOT}=.",
         f"--remap-path-prefix={cargo_home}=cargo",
+        *extra,
     ]
     env = {**env, "RUSTC_BOOTSTRAP": "1", "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)}
-    subprocess.run(["cargo", "build", "--release", "--locked", "--lib", "--target", TARGET], cwd=CRATE, env=env, check=True)
-    return TARGET_DIR / TARGET / "release" / "libchibi_wakeword.so"
+    subprocess.run(["cargo", "build", "--release", "--locked", "--lib", "--target", TARGET], cwd=crate, env=env, check=True)
+    return Path(env["CARGO_TARGET_DIR"]) / TARGET / "release" / lib
 
 
-def verify(so: Path, ndk_bin: Path) -> None:
+def verify(so: Path, ndk_bin: Path, prefix: str = JNI_PREFIX, methods: set[str] = JNI_METHODS) -> None:
     """Raises unless `so` exports exactly the JNI methods, needs only system libraries and has the NEON kernels."""
     symbols = run([ndk_bin / f"llvm-nm{EXE}", "-D", "--defined-only", so])
     exported = {line.split()[-1].split("@")[0] for line in symbols.splitlines() if line.strip()}
-    want = {JNI_PREFIX + name for name in JNI_METHODS}
+    want = {prefix + name for name in methods}
     if exported != want:
         raise RuntimeError(f"Exports differ: missing {sorted(want - exported)}, unexpected {sorted(exported - want)}")
 
@@ -139,7 +140,7 @@ def verify(so: Path, ndk_bin: Path) -> None:
     # Rust's code for this target is Thumb. A stripped library no longer says so, and is read as ARM, that is as nonsense,
     # unless told.
     code = run([ndk_bin / f"llvm-objdump{EXE}", "-d", "--no-show-raw-insn", "--triple=thumbv7-linux-androideabi", "--mattr=+neon", so])
-    print(f"Exports: {', '.join(sorted(name.removeprefix(JNI_PREFIX) for name in exported))}")
+    print(f"Exports: {', '.join(sorted(name.removeprefix(prefix) for name in exported))}")
     print(f"Needs: {', '.join(sorted(needed))}")
     # The first are the rounded kernels' products, the second the exact ones'.
     for name, pattern in [("vmla.i16", r"\bvmla\.i16\s+q"), ("vmla.f32", r"\bvmla\.f32\s+q")]:
@@ -162,10 +163,7 @@ def main() -> None:
         test(env)
         return
 
-    local_ndks = sorted((BENCH / "ndk").glob("android-ndk-*"), reverse=True)
-    if local_ndks and not os.environ.get("ANDROID_NDK_HOME"):
-        os.environ["ANDROID_NDK_HOME"] = str(local_ndks[0])
-    ndk_bin = find_ndk_bin()
+    ndk_bin = find_ndk_bin(BENCH / "ndk")
     print(f"Using NDK toolchain: {ndk_bin}", flush=True)
 
     built = build(env, ndk_bin)

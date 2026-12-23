@@ -1,0 +1,1279 @@
+diff --git a/crates/core/src/attend.rs b/crates/core/src/attend.rs
+new file mode 100644
+index 0000000..62c34a1
+--- /dev/null
++++ b/crates/core/src/attend.rs
+@@ -0,0 +1,141 @@
++//! Multi-head attention for 32-bit NEON, a few query rows at a time, so that the scores of only those rows are ever held.
++//! The keys and values are laid out once as the kernels read them.
++use crate::neon::{copy, pack, softmax};
++use crate::neon_kernel::{kernel4, kernel6};
++use crate::par::Shared;
++
++/// Inputs of the second product between two visits to memory of its sums.
++const SPAN: usize = 256;
++
++/// Keys and values of m rows, for `heads` heads of `width` values.
++pub struct Memory {
++    heads: usize,
++    width: usize,
++    m: usize,
++    /// [heads][m / 8][width][8 rows]
++    keys: Vec<f32>,
++    /// [heads][width / 8][m][8 values]
++    values: Vec<f32>,
++}
++
++/// Where jobs put their rows of a `Memory`.
++pub struct Filling<'a> {
++    keys: Shared<f32>,
++    values: Shared<f32>,
++    of: std::marker::PhantomData<&'a mut Memory>,
++    heads: usize,
++    width: usize,
++    m: usize,
++}
++
++impl Memory {
++    pub fn new(heads: usize, width: usize, m: usize) -> Self {
++        assert!(width.is_multiple_of(8));
++        Memory { heads, width, m, keys: vec![0.0; heads * m.next_multiple_of(8) * width], values: vec![0.0; heads * m * width] }
++    }
++
++    pub fn filling(&mut self) -> Filling<'_> {
++        Filling { keys: Shared::new(&mut self.keys), values: Shared::new(&mut self.values), of: std::marker::PhantomData,
++                  heads: self.heads, width: self.width, m: self.m }
++    }
++
++    /// out[rows, heads · width] = softmax(q · kᵀ · scale) · v for the rows q[rows, heads · width].
++    pub fn attend(&self, q: &[f32], rows: usize, scale: f32, out: &mut [f32]) {
++        let (d, m, width) = (self.heads * self.width, self.m, self.width);
++        assert!(q.len() >= rows * d && out.len() >= rows * d);
++        let tiles = m.div_ceil(8);
++        let stride = tiles * 8;
++        let mut scores = vec![0f32; 6 * stride];
++        let mut packed = vec![0f32; 6 * SPAN.max(width)];
++        let mut sums = vec![[0f32; 48]; width / 8];
++        let mut r = 0;
++        while r < rows {
++            let taken = (rows - r).min(6);
++            let wide = if taken > 4 { 6 } else { 4 };
++            for h in 0..self.heads {
++                for i in 0..width {
++                    for a in 0..wide {
++                        packed[i * wide + a] = if a < taken { q[(r + a) * d + h * width + i] } else { 0.0 };
++                    }
++                }
++                for t in 0..tiles {
++                    let mut acc = [0f32; 48];
++                    unsafe {
++                        let keys = self.keys.as_ptr().add((h * tiles + t) * width * 8);
++                        if wide == 6 { kernel6(packed.as_ptr(), keys, width, acc.as_mut_ptr()) } else { kernel4(packed.as_ptr(), keys, width, acc.as_mut_ptr()) }
++                        for a in 0..wide {
++                            copy(acc.as_ptr().add(8 * a), scores.as_mut_ptr().add(a * stride + 8 * t), 8);
++                        }
++                    }
++                }
++                for a in 0..taken {
++                    softmax(&mut scores[a * stride..a * stride + m], scale);
++                }
++                sums.fill([0.0; 48]);
++                for from in (0..m).step_by(SPAN) {
++                    let n = (m - from).min(SPAN);
++                    unsafe {
++                        let s = scores.as_ptr().add(from);
++                        if wide == 6 { pack_rows::<6>(s, stride, n, packed.as_mut_ptr()) } else { pack_rows::<4>(s, stride, n, packed.as_mut_ptr()) }
++                        for (g, sum) in sums.iter_mut().enumerate() {
++                            let values = self.values.as_ptr().add(((h * width / 8 + g) * m + from) * 8);
++                            if wide == 6 { kernel6(packed.as_ptr(), values, n, sum.as_mut_ptr()) } else { kernel4(packed.as_ptr(), values, n, sum.as_mut_ptr()) }
++                        }
++                    }
++                }
++                for (g, sum) in sums.iter().enumerate() {
++                    for a in 0..taken {
++                        out[(r + a) * d + h * width + 8 * g..][..8].copy_from_slice(&sum[8 * a..8 * a + 8]);
++                    }
++                }
++            }
++            r += taken;
++        }
++    }
++}
++
++/// to[n][R] = from[R rows of `stride`][n].
++unsafe fn pack_rows<const R: usize>(from: *const f32, stride: usize, n: usize, to: *mut f32) {
++    use core::arch::arm::*;
++    if stride == n {
++        return unsafe { pack::<R>(from, n, to) };
++    }
++    unsafe {
++        let lanes = n / 4 * 4;
++        for i in (0..lanes).step_by(4) {
++            for a in (0..R).step_by(2) {
++                let v = vzipq_f32(vld1q_f32(from.add(a * stride + i)), vld1q_f32(from.add((a + 1) * stride + i)));
++                let at = to.add(i * R + a);
++                vst1_f32(at, vget_low_f32(v.0));
++                vst1_f32(at.add(R), vget_high_f32(v.0));
++                vst1_f32(at.add(2 * R), vget_low_f32(v.1));
++                vst1_f32(at.add(3 * R), vget_high_f32(v.1));
++            }
++        }
++        for i in lanes..n {
++            for a in 0..R {
++                *to.add(i * R + a) = *from.add(a * stride + i);
++            }
++        }
++    }
++}
++
++impl Filling<'_> {
++    /// Row j's keys and values, [heads · width] each. Each row is put once, by one job.
++    pub fn put(&self, j: usize, keys: &[f32], values: &[f32]) {
++        let (width, tiles) = (self.width, self.m.div_ceil(8));
++        assert!(j < self.m && keys.len() >= self.heads * width && values.len() >= self.heads * width);
++        for h in 0..self.heads {
++            let (keys, values) = (&keys[h * width..][..width], &values[h * width..][..width]);
++            unsafe {
++                let tile = self.keys.part((h * tiles + j / 8) * width * 8 + j % 8, 0).as_mut_ptr();
++                for (i, k) in keys.iter().enumerate() {
++                    *tile.add(8 * i) = *k;
++                }
++                for (g, v) in values.chunks_exact(8).enumerate() {
++                    self.values.part(((h * width / 8 + g) * self.m + j) * 8, 8).copy_from_slice(v);
++                }
++            }
++        }
++    }
++}
+diff --git a/crates/core/src/integer.rs b/crates/core/src/integer.rs
+index c2322ae..06fe629 100644
+--- a/crates/core/src/integer.rs
++++ b/crates/core/src/integer.rs
+@@ -32,7 +32,30 @@ impl<'a> Matrix<'a> {
+         Matrix { w, integer }
+     }
+ 
++    /// The rows x[rows, inputs] · wᵀ + bias into y[rows, outputs], on this thread.
++    #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++    pub fn apply_into(&self, x: &[f32], bias: Option<&[f32]>, rows: usize, inputs: usize, outputs: usize, y: &mut [f32]) {
++        for y in y[..rows * outputs].chunks_exact_mut(outputs) {
++            match bias { Some(b) => y.copy_from_slice(&b[..outputs]), None => y.fill(0.0) }
++        }
++        match self.w {
++            Weights::Q4(raw) if self.integer && outputs.is_multiple_of(8) => crate::neon::add_rounded(x, raw, rows, inputs, outputs, y),
++            _ => crate::neon::add_rows(x, &self.w, rows, inputs, outputs, y),
++        }
++    }
++
+     pub fn apply(&self, x: &[f32], bias: Option<&[f32]>, rows: usize, inputs: usize, outputs: usize) -> Vec<f32> {
++        #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++        {
++            let mut y = vec![0f32; rows * outputs];
++            let (piece, out) = (crate::par::piece(rows, 32), crate::par::Shared::new(&mut y));
++            crate::par::run(rows.div_ceil(piece), &|i| {
++                let (r, n) = (i * piece, piece.min(rows - i * piece));
++                self.apply_into(&x[r * inputs..], bias, n, inputs, outputs, unsafe { out.part(r * outputs, n * outputs) });
++            });
++            y
++        }
++        #[cfg(not(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4")))]
+         match self.w {
+             Weights::Q4(raw) if self.integer => Q4 { raw, inputs, outputs, blocks: inputs / BLOCK }.apply(x, bias, rows),
+             _ => linear::linear_rows(x, &self.w, bias, rows, inputs, outputs),
+diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
+index 3f7c3c5..8ece6ba 100644
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -14,5 +14,8 @@ mod neon_kernel;
+ mod keep;
+ pub mod npy;
+ pub mod ops;
++pub mod par;
++#[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++pub mod attend;
+ pub mod rounded;
+ pub mod weights;
+diff --git a/crates/core/src/neon.rs b/crates/core/src/neon.rs
+index f73294a..ddb0561 100644
+--- a/crates/core/src/neon.rs
++++ b/crates/core/src/neon.rs
+@@ -86,7 +86,7 @@ impl Packed {
+ }
+ 
+ #[inline(always)]
+-unsafe fn copy(from: *const f32, to: *mut f32, width: usize) {
++pub(crate) unsafe fn copy(from: *const f32, to: *mut f32, width: usize) {
+     unsafe {
+         if width == COLUMNS {
+             vst1q_f32(to, vld1q_f32(from));
+@@ -98,7 +98,7 @@ unsafe fn copy(from: *const f32, to: *mut f32, width: usize) {
+ }
+ 
+ /// to[n][R] = from[R][n].
+-unsafe fn pack<const R: usize>(from: *const f32, n: usize, to: *mut f32) {
++pub(crate) unsafe fn pack<const R: usize>(from: *const f32, n: usize, to: *mut f32) {
+     unsafe {
+         let lanes = n / 4 * 4;
+         for i in (0..lanes).step_by(4) {
+@@ -588,7 +588,7 @@ unsafe fn round(x: *const f32, to: *mut i16) -> (f32, f32) {
+ }
+ 
+ #[inline(always)]
+-unsafe fn load(p: *const f32) -> float32x4_t {
++pub unsafe fn load(p: *const f32) -> float32x4_t {
+     unsafe { vld1q_f32(p) }
+ }
+ 
+@@ -621,15 +621,38 @@ unsafe fn exp_bounded(x: float32x4_t) -> float32x4_t {
+ }
+ 
+ #[inline(always)]
+-unsafe fn exp(x: float32x4_t) -> float32x4_t {
++pub unsafe fn exp(x: float32x4_t) -> float32x4_t {
+     unsafe { exp_bounded(vminq_f32(vmaxq_f32(x, vdupq_n_f32(-87.0)), vdupq_n_f32(88.0))) }
+ }
+ 
++/// 1 / x within about 1 ulp, by two Newton steps.
++#[inline(always)]
++pub unsafe fn inverse(x: float32x4_t) -> float32x4_t {
++    unsafe {
++        let mut e = vrecpeq_f32(x);
++        e = vmulq_f32(e, vrecpsq_f32(x, e));
++        vmulq_f32(e, vrecpsq_f32(x, e))
++    }
++}
++
++/// √x for x >= 0, by three Newton steps from the estimate of 1 / √x; 0 stays 0.
++#[inline(always)]
++pub unsafe fn root(x: float32x4_t) -> float32x4_t {
++    unsafe {
++        let x1 = vmaxq_f32(x, vdupq_n_f32(1e-30));
++        let mut e = vrsqrteq_f32(x1);
++        for _ in 0..3 {
++            e = vmulq_f32(e, vrsqrtsq_f32(vmulq_f32(x1, e), e));
++        }
++        vmulq_f32(x, e)
++    }
++}
++
+ #[inline(always)]
+ unsafe fn erf(x: float32x4_t) -> float32x4_t {
+     unsafe {
+         let (one, a) = (vdupq_n_f32(1.0), vabsq_f32(x));
+-        let t = divided(one, vaddq_f32(one, vmulq_f32(vdupq_n_f32(0.327_591_1), a)));
++        let t = inverse(vaddq_f32(one, vmulq_f32(vdupq_n_f32(0.327_591_1), a)));
+         let mut p = vdupq_n_f32(1.061_405_4);
+         for c in [-1.453_152_1, 1.421_413_7, -0.284_496_74, 0.254_829_6] {
+             p = vaddq_f32(vdupq_n_f32(c), vmulq_f32(t, p));
+@@ -751,3 +774,80 @@ pub fn layer_norm4(rows: &mut [f32], weight: &[f32], bias: &[f32]) {
+         }
+     }
+ }
++
++/// The softmax of row · scale, in place.
++pub fn softmax(row: &mut [f32], scale: f32) {
++    let lanes = row.len() / 4 * 4;
++    let p = row.as_mut_ptr();
++    unsafe {
++        let across = |v: float32x4_t| [vgetq_lane_f32::<0>(v), vgetq_lane_f32::<1>(v), vgetq_lane_f32::<2>(v), vgetq_lane_f32::<3>(v)];
++        let mut most = vdupq_n_f32(f32::NEG_INFINITY);
++        for i in (0..lanes).step_by(4) {
++            most = vmaxq_f32(most, load(p.add(i)));
++        }
++        let top = row[lanes..].iter().copied().chain(across(most)).fold(f32::NEG_INFINITY, f32::max);
++        let (shift, factor, least) = (vdupq_n_f32(top), vdupq_n_f32(scale), vdupq_n_f32(-87.0));
++        let mut sum = vdupq_n_f32(0.0);
++        for i in (0..lanes).step_by(4) {
++            let e = exp_bounded(vmaxq_f32(vmulq_f32(vsubq_f32(load(p.add(i)), shift), factor), least));
++            vst1q_f32(p.add(i), e);
++            sum = vaddq_f32(sum, e);
++        }
++        let mut total: f32 = across(sum).iter().sum();
++        for v in row[lanes..].iter_mut() {
++            *v = crate::fastmath::exp((*v - top) * scale);
++            total += *v;
++        }
++        let part = vdupq_n_f32(1.0 / total);
++        for i in (0..lanes).step_by(4) {
++            vst1q_f32(p.add(i), vmulq_f32(load(p.add(i)), part));
++        }
++        for v in row[lanes..].iter_mut() {
++            *v /= total;
++        }
++    }
++}
++
++/// max(x, 0).
++pub fn relu(x: &mut [f32]) {
++    let lanes = x.len() / 4 * 4;
++    for i in (0..lanes).step_by(4) {
++        unsafe {
++            let p = x.as_mut_ptr().add(i);
++            vst1q_f32(p, vmaxq_f32(load(p), vdupq_n_f32(0.0)));
++        }
++    }
++    for v in &mut x[lanes..] {
++        *v = v.max(0.0);
++    }
++}
++
++/// Output rows r0..r1 of the depthwise convolution of x[rows, channels] with w[taps, channels], zero padded, into y.
++#[allow(clippy::too_many_arguments)]
++pub fn depthwise(x: &[f32], w: &[f32], bias: &[f32], rows: usize, channels: usize, taps: usize, r0: usize, r1: usize, y: &mut [f32]) {
++    assert!(channels.is_multiple_of(4) && r1 <= rows && x.len() >= rows * channels && w.len() >= taps * channels && bias.len() >= channels
++            && y.len() >= (r1 - r0) * channels);
++    let reach = taps / 2;
++    for t in r0..r1 {
++        let (first, last) = (reach.saturating_sub(t), taps.min(rows + reach - t));
++        for c in (0..channels).step_by(8.min(channels)) {
++            unsafe {
++                let wide = channels - c >= 8;
++                let mut a = load(bias.as_ptr().add(c));
++                let mut b = if wide { load(bias.as_ptr().add(c + 4)) } else { a };
++                for k in first..last {
++                    let (xp, wp) = (x.as_ptr().add((t + k - reach) * channels + c), w.as_ptr().add(k * channels + c));
++                    a = vmlaq_f32(a, load(xp), load(wp));
++                    if wide {
++                        b = vmlaq_f32(b, load(xp.add(4)), load(wp.add(4)));
++                    }
++                }
++                let to = y.as_mut_ptr().add((t - r0) * channels + c);
++                vst1q_f32(to, a);
++                if wide {
++                    vst1q_f32(to.add(4), b);
++                }
++            }
++        }
++    }
++}
+diff --git a/crates/core/src/par.rs b/crates/core/src/par.rs
+new file mode 100644
+index 0000000..513f0be
+--- /dev/null
++++ b/crates/core/src/par.rs
+@@ -0,0 +1,167 @@
++//! Splits work over a few threads that stay between calls. A thread that has nothing to do looks for work for some tens of
++//! microseconds, about the time between two parts of a layer, and then sleeps. A call waits only for the threads that took
++//! part of its work, so one that is late to wake up, or that has no core, costs nothing.
++use std::cell::{Cell, UnsafeCell};
++use std::panic::{AssertUnwindSafe, catch_unwind};
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
++use std::sync::{Condvar, Mutex, Once, PoisonError};
++
++const SPINS: usize = 4000;
++
++type Job = *const (dyn Fn(usize) + Sync);
++
++struct Pool {
++    threads: AtomicUsize,
++    /// Counts the calls; `open` is that count while a call has work to give, else 0.
++    call: AtomicUsize,
++    open: AtomicUsize,
++    active: AtomicUsize,
++    next: AtomicUsize,
++    /// A job of the call panicked: the call does so too, once no thread is at work on it.
++    failed: AtomicBool,
++    job: UnsafeCell<Option<(Job, usize)>>,
++    asleep: AtomicUsize,
++    lock: Mutex<()>,
++    wake: Condvar,
++}
++unsafe impl Sync for Pool {}
++
++static POOL: Pool = Pool {
++    threads: AtomicUsize::new(1), call: AtomicUsize::new(0), open: AtomicUsize::new(0), active: AtomicUsize::new(0),
++    next: AtomicUsize::new(0), failed: AtomicBool::new(false), job: UnsafeCell::new(None), asleep: AtomicUsize::new(0), lock: Mutex::new(()), wake: Condvar::new(),
++};
++static CALLER: Mutex<()> = Mutex::new(());
++
++thread_local! { static INSIDE: Cell<bool> = const { Cell::new(false) }; }
++
++/// How many threads a call uses, the caller's among them. It is set once, before the first call.
++pub fn set_threads(threads: usize) {
++    static ONCE: Once = Once::new();
++    ONCE.call_once(|| {
++        for _ in 1..threads {
++            std::thread::Builder::new().name("chibi-par".into()).stack_size(256 << 10).spawn(work).unwrap();
++        }
++        POOL.threads.store(threads.max(1), SeqCst);
++    });
++}
++
++pub fn threads() -> usize {
++    POOL.threads.load(SeqCst)
++}
++
++fn work() {
++    INSIDE.with(|i| i.set(true));
++    let mut seen = 0;
++    loop {
++        let mut spins = 0;
++        while POOL.call.load(SeqCst) == seen {
++            spins += 1;
++            if spins < SPINS {
++                std::hint::spin_loop();
++                continue;
++            }
++            let mut held = POOL.lock.lock().unwrap();
++            POOL.asleep.fetch_add(1, SeqCst);
++            while POOL.call.load(SeqCst) == seen {
++                held = POOL.wake.wait(held).unwrap();
++            }
++            POOL.asleep.fetch_sub(1, SeqCst);
++        }
++        seen = POOL.call.load(SeqCst);
++        // Either this thread sees the call closed, or the caller sees it active and waits.
++        POOL.active.fetch_add(1, SeqCst);
++        if POOL.open.load(SeqCst) == seen {
++            let (job, count) = unsafe { (*POOL.job.get()).unwrap() };
++            take(unsafe { &*job }, count);
++        }
++        POOL.active.fetch_sub(1, SeqCst);
++    }
++}
++
++fn take(job: &(dyn Fn(usize) + Sync), count: usize) {
++    let taken = catch_unwind(AssertUnwindSafe(|| {
++        loop {
++            let i = POOL.next.fetch_add(1, SeqCst);
++            if i >= count {
++                return;
++            }
++            job(i);
++        }
++    }));
++    if taken.is_err() {
++        POOL.failed.store(true, SeqCst);
++    }
++}
++
++/// job(i) for each i < count, in any order and on any thread. Within a job, and on one thread, they run one after another.
++/// Panics if a job does.
++pub fn run(count: usize, job: &(dyn Fn(usize) + Sync)) {
++    if count <= 1 || threads() == 1 || INSIDE.with(Cell::get) {
++        return (0..count).for_each(job);
++    }
++    let one = CALLER.lock().unwrap_or_else(PoisonError::into_inner);
++    unsafe { *POOL.job.get() = Some((std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), Job>(job), count)) };
++    POOL.next.store(0, SeqCst);
++    let call = POOL.call.load(SeqCst) + 1;
++    POOL.open.store(call, SeqCst);
++    POOL.call.store(call, SeqCst);
++    if POOL.asleep.load(SeqCst) > 0 {
++        drop(POOL.lock.lock().unwrap());
++        POOL.wake.notify_all();
++    }
++    INSIDE.with(|i| i.set(true));
++    take(job, count);
++    INSIDE.with(|i| i.set(false));
++    POOL.open.store(0, SeqCst);
++    let mut spins = 0;
++    while POOL.active.load(SeqCst) > 0 {
++        spins += 1;
++        if spins < SPINS { std::hint::spin_loop() } else { std::thread::yield_now() }
++    }
++    let failed = POOL.failed.swap(false, SeqCst);
++    drop(one);
++    assert!(!failed, "a job on the pool panicked");
++}
++
++/// Rows in pieces of a multiple of 8, the rows one integer kernel takes: at most `most`, and small enough to give every
++/// thread one.
++pub fn piece(rows: usize, most: usize) -> usize {
++    rows.div_ceil(threads()).next_multiple_of(8).min(most)
++}
++
++/// A pointer that jobs share, each writing its own part.
++#[derive(Clone, Copy)]
++pub struct Shared<T>(*mut T);
++unsafe impl<T> Sync for Shared<T> {}
++unsafe impl<T> Send for Shared<T> {}
++impl<T> Shared<T> {
++    pub fn new(v: &mut [T]) -> Self {
++        Shared(v.as_mut_ptr())
++    }
++    /// # Safety
++    /// The part is inside the slice, and no other job touches it.
++    #[allow(clippy::mut_from_ref)]
++    pub unsafe fn part(&self, from: usize, count: usize) -> &mut [T] {
++        unsafe { std::slice::from_raw_parts_mut(self.0.add(from), count) }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn every_job_runs_once_and_a_panic_reaches_the_caller() {
++        set_threads(2);
++        for _ in 0..200 {
++            let mut hits = vec![0u32; 37];
++            let out = Shared::new(&mut hits);
++            run(37, &|i| unsafe { out.part(i, 1)[0] += 1 });
++            assert!(hits.iter().all(|&n| n == 1));
++        }
++        assert!(catch_unwind(|| run(8, &|i| assert_ne!(i, 5))).is_err());
++        let done = AtomicUsize::new(0);
++        run(8, &|_| { done.fetch_add(1, SeqCst); });
++        assert_eq!(done.load(SeqCst), 8);
++    }
++}
+diff --git a/crates/tts/src/fft.rs b/crates/tts/src/fft.rs
+index b45b17c..30ba001 100644
+--- a/crates/tts/src/fft.rs
++++ b/crates/tts/src/fft.rs
+@@ -43,7 +43,9 @@ impl Fft {
+         unsafe {
+             simd::stages(re, im, &self.stages);
+         }
+-        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++        #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++        crate::neon::stages(re, im, &self.stages);
++        #[cfg(not(any(all(target_arch = "wasm32", target_feature = "simd128"), all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))))]
+         for (cos, sin) in &self.stages {
+             let half = cos.len();
+             for (re, im) in re.chunks_exact_mut(2 * half).zip(im.chunks_exact_mut(2 * half)) {
+diff --git a/crates/tts/src/lib.rs b/crates/tts/src/lib.rs
+index 96962c1..b0c3eed 100644
+--- a/crates/tts/src/lib.rs
++++ b/crates/tts/src/lib.rs
+@@ -1,5 +1,6 @@
+ //! ChibiTTS.synthesize for one utterance. The weights stay as the GGUF file stores them: float32 is read in place, and
+ //! float16, int8 and int4 matrices are expanded sixteen outputs at a time where a product uses them.
++#![cfg_attr(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"), feature(stdarch_arm_neon_intrinsics))]
+ pub mod config;
+ mod fastmath;
+ mod fft;
+@@ -9,3 +10,5 @@ mod ops;
+ mod signal;
+ #[cfg(target_arch = "wasm32")]
+ mod web;
++#[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++mod neon;
+diff --git a/crates/tts/src/model.rs b/crates/tts/src/model.rs
+index 5a08d5f..f57cc8c 100644
+--- a/crates/tts/src/model.rs
++++ b/crates/tts/src/model.rs
+@@ -9,7 +9,11 @@ use crate::config::Config;
+ use crate::layout;
+ use crate::ops::{convolve, depthwise, kernels, softmax, transposed};
+ use crate::fft::Fft;
+-use crate::signal::{edge_gain, filter, gaussian, phase_field, pulse_train};
++#[cfg(not(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4")))]
++use crate::signal::filter;
++#[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++use crate::neon::filter;
++use crate::signal::{edge_gain, gaussian, phase_field, pulse_train};
+ 
+ /// Taps of the duration predictor's convolutions.
+ const TAPS: usize = 3;
+@@ -25,6 +29,11 @@ impl Linear<'_> {
+     fn apply(&self, x: &[f32], rows: usize) -> Vec<f32> {
+         self.w.apply(x, Some(self.b), rows, self.inputs, self.outputs)
+     }
++
++    #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++    fn apply_into(&self, x: &[f32], rows: usize, y: &mut [f32]) {
++        self.w.apply_into(x, Some(self.b), rows, self.inputs, self.outputs, y);
++    }
+ }
+ 
+ struct Norm<'a> {
+@@ -50,7 +59,8 @@ struct Stack<'a> {
+ 
+ /// A convolution along rows, [outputs, (tap, input)] in the file.
+ struct Conv<'a> {
+-    w: Weights<'a>,
++    /// As `convolve` reads them.
++    w: Vec<f32>,
+     b: &'a [f32],
+     inputs: usize,
+     outputs: usize,
+@@ -132,7 +142,7 @@ impl<'a> Tensors<'_, 'a> {
+     }
+ 
+     fn conv(&self, name: &str, inputs: usize, outputs: usize) -> Result<Conv<'a>, String> {
+-        Ok(Conv { w: self.stored(&format!("{name}.weight"), &[outputs, TAPS * inputs])?, b: self.get(&format!("{name}.bias"), &[outputs])?, inputs, outputs })
++        Ok(Conv { w: kernels(&self.stored(&format!("{name}.weight"), &[outputs, TAPS * inputs])?, outputs, TAPS, inputs), b: self.get(&format!("{name}.bias"), &[outputs])?, inputs, outputs })
+     }
+ 
+     fn stack(&self, name: &str, layers: usize, c: &Config) -> Result<Stack<'a>, String> {
+@@ -223,6 +233,73 @@ impl<'a> Model<'a> {
+         block.out.apply(&mixed, rows)
+     }
+ 
++    /// One block in place, a few rows at a time and on every thread.
++    #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++    fn block(&self, block: &Block, x: &mut [f32], rows: usize, table: &(Vec<f32>, Vec<f32>)) {
++        use chibi_core::attend::Memory;
++        use chibi_core::par::{Shared, piece, run};
++        let c = &self.config;
++        let (channels, width, half) = (c.channels, c.channels / c.heads, c.channels / c.heads / 2);
++        let (size, few) = (piece(rows, 32), piece(rows, 24));
++        let mut memory = Memory::new(c.heads, width, rows);
++        let mut queries = vec![0f32; rows * channels];
++        {
++            let (filling, queries, x) = (memory.filling(), Shared::new(&mut queries), &*x);
++            run(rows.div_ceil(size), &|i| {
++                let (r, n) = (i * size, size.min(rows - i * size));
++                let mut y = x[r * channels..(r + n) * channels].to_vec();
++                layer_norm(&mut y, block.norm1.w, block.norm1.b);
++                let mut qkv = vec![0f32; n * 3 * channels];
++                block.qkv.apply_into(&y, n, &mut qkv);
++                for (l, row) in qkv.chunks_exact_mut(3 * channels).enumerate() {
++                    let t = r + l;
++                    let (cos, sin) = (&table.0[t * half..(t + 1) * half], &table.1[t * half..(t + 1) * half]);
++                    let (qk, v) = row.split_at_mut(2 * channels);
++                    for head in qk.chunks_exact_mut(width) {
++                        for ((pair, cos), sin) in head.chunks_exact_mut(2).zip(cos).zip(sin) {
++                            let (a, b) = (pair[0], pair[1]);
++                            pair[0] = a * cos - b * sin;
++                            pair[1] = a * sin + b * cos;
++                        }
++                    }
++                    let (q, k) = qk.split_at(channels);
++                    unsafe { queries.part(t * channels, channels) }.copy_from_slice(q);
++                    filling.put(t, k, v);
++                }
++            });
++        }
++        let scale = 1.0 / (width as f32).sqrt();
++        {
++            let x = Shared::new(x);
++            run(rows.div_ceil(few), &|i| {
++                let (r, n) = (i * few, few.min(rows - i * few));
++                let (mut mixed, mut y) = (vec![0f32; n * channels], vec![0f32; n * channels]);
++                memory.attend(&queries[r * channels..], n, scale, &mut mixed);
++                block.out.apply_into(&mixed, n, &mut y);
++                chibi_core::ops::add(unsafe { x.part(r * channels, n * channels) }, &y);
++            });
++        }
++        let mut normed = queries;
++        normed.copy_from_slice(x);
++        {
++            let normed = Shared::new(&mut normed);
++            run(rows.div_ceil(size), &|i| {
++                let (r, n) = (i * size, size.min(rows - i * size));
++                layer_norm(unsafe { normed.part(r * channels, n * channels) }, block.norm2.w, block.norm2.b);
++            });
++        }
++        let x = Shared::new(x);
++        run(rows.div_ceil(size), &|i| {
++            let (r, n) = (i * size, size.min(rows - i * size));
++            let (mut near, mut wide) = (vec![0f32; n * channels], vec![0f32; n * block.expand.outputs]);
++            chibi_core::neon::depthwise(&normed, &block.depthwise.0, block.depthwise.1, rows, channels, c.kernel, r, r + n, &mut near);
++            block.expand.apply_into(&near, n, &mut wide);
++            gelu(&mut wide);
++            block.project.apply_into(&wide, n, &mut near);
++            chibi_core::ops::add(unsafe { x.part(r * channels, n * channels) }, &near);
++        });
++    }
++
+     fn stack(&self, stack: &Stack, mut x: Vec<f32>, rows: usize) -> Vec<f32> {
+         let channels = self.config.channels;
+         let width = channels / self.config.heads;
+@@ -236,6 +313,11 @@ impl<'a> Model<'a> {
+                 table.1.push(angle.sin());
+             }
+         }
++        #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++        for block in &stack.blocks {
++            self.block(block, &mut x, rows, &table);
++        }
++        #[cfg(not(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4")))]
+         for block in &stack.blocks {
+             let mut y = x.clone();
+             layer_norm(&mut y, block.norm1.w, block.norm1.b);
+@@ -361,10 +443,10 @@ impl<'a> Model<'a> {
+     /// The duration predictor's output for each token: log(1 + frames) and the logit of a pause's presence.
+     fn predict_durations(&self, hidden: &[f32], n: usize) -> Vec<f32> {
+         let (conv1, norm1, conv2, norm2, out) = &self.duration;
+-        let mut d = convolve(hidden, &kernels(&conv1.w, conv1.outputs, TAPS, conv1.inputs), conv1.b, n, conv1.inputs, conv1.outputs, TAPS);
++        let mut d = convolve(hidden, &conv1.w, conv1.b, n, conv1.inputs, conv1.outputs, TAPS);
+         gelu(&mut d);
+         layer_norm(&mut d, norm1.w, norm1.b);
+-        let mut d = convolve(&d, &kernels(&conv2.w, conv2.outputs, TAPS, conv2.inputs), conv2.b, n, conv2.inputs, conv2.outputs, TAPS);
++        let mut d = convolve(&d, &conv2.w, conv2.b, n, conv2.inputs, conv2.outputs, TAPS);
+         gelu(&mut d);
+         layer_norm(&mut d, norm2.w, norm2.b);
+         out.apply(&d, n)
+@@ -402,9 +484,12 @@ impl<'a> Model<'a> {
+             None => None,
+         };
+         let bins = c.synth_fft / 2 + 1;
++        #[cfg(not(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4")))]
+         let rotate = field.as_ref().map(|f| move |frame: usize, k: usize| f[frame * bins + k]);
++        #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++        let rotate = field.as_ref().map(|f| move |frame: usize| &f[frame * bins..(frame + 1) * bins]);
+         let pulses = pulse_train(f0, c.sample_rate, c.hop, c.harmonic_limit);
+-        let voiced = filter(&pulses, &self.synth_fft, c.synth_hop, harmonic_frames, |f, cepstrum| {
++        let voiced = filter(&pulses, &self.synth_fft, c.synth_hop, harmonic_frames, &|f, cepstrum| {
+             let sub = f.min(h_steps * frames - 1);
+             let (here, next) = (sub / h_steps, ((sub + 1) / h_steps).min(frames - 1));
+             for i in 0..c.cep_causal {
+@@ -415,7 +500,7 @@ impl<'a> Model<'a> {
+                 cepstrum[c.synth_fft - 1 - i] = 0.5 * (h[here * hw + at] + h[next * hw + at]) * lifter(i + 1);
+             }
+             cepstrum[0] += h[here * hw + split + sub % h_steps];
+-        }, rotate.as_ref().map(|r| r as &dyn Fn(usize, usize) -> f32));
++        }, rotate.as_ref().map(|r| r as _));
+         let g = self.noise.apply(acoustic, frames);
+         let (gw, g_steps) = (self.noise.outputs, c.hop / c.noise_hop);
+         let generated;
+@@ -423,7 +508,7 @@ impl<'a> Model<'a> {
+             Some(noise) => noise.get(..samples).ok_or("the noise given is shorter than the utterance's samples")?,
+             None => { generated = gaussian(samples, o.seed); &generated[..] }
+         };
+-        let unvoiced = filter(noise, &self.noise_fft, c.noise_hop, g_steps * frames + 3, |f, cepstrum| {
++        let unvoiced = filter(noise, &self.noise_fft, c.noise_hop, g_steps * frames + 3, &|f, cepstrum| {
+             let sub = f.min(g_steps * frames - 1);
+             let here = sub / g_steps;
+             for i in 0..c.noise_cep {
+diff --git a/crates/tts/src/neon.rs b/crates/tts/src/neon.rs
+new file mode 100644
+index 0000000..3fc42c2
+--- /dev/null
++++ b/crates/tts/src/neon.rs
+@@ -0,0 +1,371 @@
++//! signal.rs and fft.rs for 32-bit NEON. The transforms and polynomials are the scalar code's; divisions and square roots go
++//! by Newton steps, so values agree to a few ulp, not to the bit.
++use core::arch::arm::*;
++use std::f64::consts::PI;
++
++use chibi_core::neon::{exp, inverse, load, root};
++use chibi_core::par::{Shared, run, threads};
++
++use crate::fft::Fft;
++
++type V = float32x4_t;
++
++#[inline(always)]
++unsafe fn splat(x: f32) -> V {
++    unsafe { vdupq_n_f32(x) }
++}
++
++/// The nearest integer, ties to even, for |x| < 2^22.
++#[inline(always)]
++unsafe fn nearest(x: V) -> V {
++    unsafe { vsubq_f32(vaddq_f32(x, splat(12_582_912.0)), splat(12_582_912.0)) }
++}
++
++/// (sin x, cos x), as fastmath::sin_cos.
++#[inline(always)]
++unsafe fn sin_cos(x: V) -> (V, V) {
++    unsafe {
++        let q = nearest(vmulq_f32(x, splat(std::f32::consts::FRAC_2_PI)));
++        let r = vmlsq_f32(vmlsq_f32(vmlsq_f32(x, q, splat(1.570_312_5)), q, splat(4.837_513e-4)), q, splat(7.549_79e-8));
++        let r2 = vmulq_f32(r, r);
++        let s = vmlaq_f32(splat(8.332_161e-3), r2, splat(-1.951_529_6e-4));
++        let s = vmlaq_f32(splat(-1.666_665_5e-1), r2, s);
++        let s = vmlaq_f32(r, vmulq_f32(r, r2), s);
++        let c = vmlaq_f32(splat(-1.388_731_6e-3), r2, splat(2.443_315_7e-5));
++        let c = vmlaq_f32(splat(4.166_664_6e-2), r2, c);
++        let c = vmlaq_f32(vmlsq_f32(splat(1.0), splat(0.5), r2), vmulq_f32(r2, r2), c);
++        let quadrant = vcvtq_s32_f32(q);
++        let one = vdupq_n_s32(1);
++        let odd = vtstq_s32(quadrant, one);
++        let turn = |v: V, of: int32x4_t| {
++            let sign = vshlq_n_s32::<30>(vandq_s32(of, vdupq_n_s32(2)));
++            vreinterpretq_f32_s32(veorq_s32(vreinterpretq_s32_f32(v), sign))
++        };
++        (turn(vbslq_f32(odd, c, s), quadrant), turn(vbslq_f32(odd, s, c), vaddq_s32(quadrant, one)))
++    }
++}
++
++/// ln x for x > 0 and finite, as fastmath::ln.
++#[inline(always)]
++unsafe fn ln(x: V) -> V {
++    unsafe {
++        let bits = vreinterpretq_u32_f32(x);
++        let e = vsubq_s32(vreinterpretq_s32_u32(vshrq_n_u32::<23>(bits)), vdupq_n_s32(126));
++        let m = vreinterpretq_f32_u32(vorrq_u32(vandq_u32(bits, vdupq_n_u32(0x007f_ffff)), vdupq_n_u32(0x3f00_0000)));
++        let small = vcltq_f32(m, splat(std::f32::consts::FRAC_1_SQRT_2));
++        let e = vcvtq_f32_s32(vaddq_s32(e, vreinterpretq_s32_u32(small)));
++        let m = vsubq_f32(vbslq_f32(small, vaddq_f32(m, m), m), splat(1.0));
++        let z = vmulq_f32(m, m);
++        let mut y = splat(7.037_683_6e-2);
++        for c in [-1.151_461e-1, 1.167_699_9e-1, -1.242_014_1e-1, 1.424_932_3e-1, -1.666_805_8e-1, 2.000_071_4e-1, -2.499_999_4e-1,
++                  3.333_333e-1] {
++            y = vmlaq_f32(splat(c), y, m);
++        }
++        let y = vmlaq_f32(vmulq_f32(vmulq_f32(y, m), z), e, splat(-2.121_944_4e-4));
++        let y = vmlsq_f32(y, z, splat(0.5));
++        vmlaq_f32(vaddq_f32(m, y), e, splat(0.693_359_4))
++    }
++}
++
++/// The transform after the bit reversal: stages two at a time, so that values pass through memory half as often.
++pub fn stages(re: &mut [f32], im: &mut [f32], stages: &[(Vec<f32>, Vec<f32>)]) {
++    let n = re.len();
++    assert!(n.is_multiple_of(16) && im.len() == n);
++    let (rp, ip) = (re.as_mut_ptr(), im.as_mut_ptr());
++    unsafe {
++        // The twiddles of the first two are 1 and -i.
++        for at in (0..n).step_by(16) {
++            let (r, i) = (vld4q_f32(rp.add(at)), vld4q_f32(ip.add(at)));
++            let (r0, r1, r2, r3) = (vaddq_f32(r.0, r.1), vsubq_f32(r.0, r.1), vaddq_f32(r.2, r.3), vsubq_f32(r.2, r.3));
++            let (i0, i1, i2, i3) = (vaddq_f32(i.0, i.1), vsubq_f32(i.0, i.1), vaddq_f32(i.2, i.3), vsubq_f32(i.2, i.3));
++            vst4q_f32(rp.add(at), float32x4x4_t(vaddq_f32(r0, r2), vaddq_f32(r1, i3), vsubq_f32(r0, r2), vsubq_f32(r1, i3)));
++            vst4q_f32(ip.add(at), float32x4x4_t(vaddq_f32(i0, i2), vsubq_f32(i1, r3), vsubq_f32(i0, i2), vaddq_f32(i1, r3)));
++        }
++        let mut stage = 2;
++        while stage + 1 < stages.len() {
++            let ((c1, s1), (c2, s2)) = (&stages[stage], &stages[stage + 1]);
++            let h = c1.len();
++            for first in (0..n).step_by(4 * h) {
++                for k in (0..h).step_by(4) {
++                    let at = |j: usize| (rp.add(first + j * h + k), ip.add(first + j * h + k));
++                    let times = |(r, i): (V, V), c: V, s: V| (vmlsq_f32(vmulq_f32(r, c), i, s), vmlaq_f32(vmulq_f32(r, s), i, c));
++                    let read = |(r, i): (*mut f32, *mut f32)| (load(r), load(i));
++                    let (wc, ws) = (load(c1.as_ptr().add(k)), load(s1.as_ptr().add(k)));
++                    let (a0, a1) = (read(at(0)), times(read(at(1)), wc, ws));
++                    let (a2, a3) = (read(at(2)), times(read(at(3)), wc, ws));
++                    let (wc, ws) = (load(c2.as_ptr().add(k)), load(s2.as_ptr().add(k)));
++                    let (b0, b1) = ((vaddq_f32(a0.0, a1.0), vaddq_f32(a0.1, a1.1)), (vsubq_f32(a0.0, a1.0), vsubq_f32(a0.1, a1.1)));
++                    let b2 = times((vaddq_f32(a2.0, a3.0), vaddq_f32(a2.1, a3.1)), wc, ws);
++                    let b3 = times((vsubq_f32(a2.0, a3.0), vsubq_f32(a2.1, a3.1)), wc, ws);
++                    let write = |(r, i): (*mut f32, *mut f32), x: V, y: V| {
++                        vst1q_f32(r, x);
++                        vst1q_f32(i, y);
++                    };
++                    write(at(0), vaddq_f32(b0.0, b2.0), vaddq_f32(b0.1, b2.1));
++                    write(at(1), vaddq_f32(b1.0, b3.1), vsubq_f32(b1.1, b3.0));
++                    write(at(2), vsubq_f32(b0.0, b2.0), vsubq_f32(b0.1, b2.1));
++                    write(at(3), vsubq_f32(b1.0, b3.1), vaddq_f32(b1.1, b3.0));
++                }
++            }
++            stage += 2;
++        }
++        if stage < stages.len() {
++            let (cos, sin) = &stages[stage];
++            let h = cos.len();
++            for k in (0..h).step_by(4) {
++                let (c, s) = (load(cos.as_ptr().add(k)), load(sin.as_ptr().add(k)));
++                let (ra, ia, rb, ib) = (load(rp.add(k)), load(ip.add(k)), load(rp.add(h + k)), load(ip.add(h + k)));
++                let (x, y) = (vmlsq_f32(vmulq_f32(rb, c), ib, s), vmlaq_f32(vmulq_f32(rb, s), ib, c));
++                vst1q_f32(rp.add(k), vaddq_f32(ra, x));
++                vst1q_f32(ip.add(k), vaddq_f32(ia, y));
++                vst1q_f32(rp.add(h + k), vsubq_f32(ra, x));
++                vst1q_f32(ip.add(h + k), vsubq_f32(ia, y));
++            }
++        }
++    }
++}
++
++/// Four values from p on, last first.
++#[inline(always)]
++unsafe fn backwards(p: *const f32) -> V {
++    unsafe { turned(load(p)) }
++}
++
++#[inline(always)]
++unsafe fn turned(v: V) -> V {
++    unsafe {
++        let v = vrev64q_f32(v);
++        vcombine_f32(vget_high_f32(v), vget_low_f32(v))
++    }
++}
++
++type Phase<'a> = Option<&'a (dyn Fn(usize) -> &'a [f32] + Sync)>;
++
++/// signal::filter, with `phase(f)` the row of rotations of frame f. The frames are split among the threads, each adding into
++/// a buffer of its own.
++pub fn filter(source: &[f32], fft: &Fft, hop: usize, frames: usize, cepstrum: &(dyn Fn(usize, &mut [f32]) + Sync), phase: Phase) -> Vec<f32> {
++    let (size, half) = (fft.size, fft.size / 2);
++    let pairs = frames.div_ceil(2);
++    let piece = pairs.div_ceil(threads());
++    let pieces = pairs.div_ceil(piece);
++    let mut sums: Vec<Vec<f32>> = vec![Vec::new(); pieces];
++    {
++        let sums = Shared::new(&mut sums);
++        run(pieces, &|i| {
++            let (from, to) = (i * piece, pairs.min((i + 1) * piece));
++            let mut sum = vec![0f32; (to - from) * 2 * hop + size];
++            some_frames(source, fft, hop, frames, cepstrum, phase, from, to, &mut sum);
++            let slot = unsafe { sums.part(i, 1) };
++            slot[0] = sum;
++        });
++    }
++    let mut sum = vec![0f32; frames.next_multiple_of(2) * hop + size];
++    for (i, part) in sums.iter().enumerate() {
++        chibi_core::ops::add(&mut sum[i * piece * 2 * hop..][..part.len()], part);
++    }
++    // The squared windows over a sample: the same for each hop but those at the ends.
++    let mut weight = vec![0f32; frames * hop + size];
++    let squared: Vec<f32> = fft.window.iter().map(|w| w * w).collect();
++    for f in 0..frames {
++        chibi_core::ops::add(&mut weight[f * hop..][..size], &squared);
++    }
++    let mut out = vec![0f32; source.len()];
++    let lanes = out.len() / 4 * 4;
++    for n in (0..lanes).step_by(4) {
++        unsafe {
++            let (s, w) = (load(sum.as_ptr().add(n + half)), load(weight.as_ptr().add(n + half)));
++            vst1q_f32(out.as_mut_ptr().add(n), vmulq_f32(s, inverse(w)));
++        }
++    }
++    for n in lanes..out.len() {
++        out[n] = sum[n + half] / weight[n + half];
++    }
++    out
++}
++
++/// Adds pairs of frames from..to into `sum`, which begins at frame 2 · from. The steps are signal::filter's.
++#[allow(clippy::too_many_arguments)]
++fn some_frames(source: &[f32], fft: &Fft, hop: usize, frames: usize, cepstrum: &(dyn Fn(usize, &mut [f32]) + Sync), phase: Phase, from: usize,
++               to: usize, sum: &mut [f32]) {
++    let (size, half) = (fft.size, fft.size / 2);
++    let mut space = vec![0f32; 4 * size];
++    let (re, rest) = space.split_at_mut(size);
++    let (im, rest) = rest.split_at_mut(size);
++    let (cr, ci) = rest.split_at_mut(size);
++    let windowed = |f: usize, out: &mut [f32]| {
++        let start = (f * hop) as isize - half as isize;
++        let first = (-start).clamp(0, size as isize) as usize;
++        let last = (source.len() as isize - start).clamp(first as isize, size as isize) as usize;
++        out[..first].fill(0.0);
++        out[last..].fill(0.0);
++        if last > first {
++            let from = &source[(start + first as isize) as usize..][..last - first];
++            for (o, s) in out[first..last].iter_mut().zip(from) {
++                *o = *s;
++            }
++            for n in (0..size).step_by(4) {
++                unsafe {
++                    let p = out.as_mut_ptr().add(n);
++                    vst1q_f32(p, vmulq_f32(load(p), load(fft.window.as_ptr().add(n))));
++                }
++            }
++        }
++    };
++    let none = vec![0f32; half + 1];
++    for f in (2 * from..2 * to).step_by(2) {
++        let pair = f + 1 < frames;
++        windowed(f, re);
++        if pair { windowed(f + 1, im) } else { im.fill(0.0) }
++        fft.run(re, im);
++        cr.fill(0.0);
++        ci.fill(0.0);
++        cepstrum(f, cr);
++        if pair {
++            cepstrum(f + 1, ci);
++        }
++        fft.run(cr, ci);
++        let turns = [phase.map_or(&none[..], |p| p(f)), if pair { phase.map_or(&none[..], |p| p(f + 1)) } else { &none[..] }];
++        assert!(turns.iter().all(|t| t.len() > half));
++        // Bins k..k + 4 and their mirrors.
++        let bins = |k: usize, [xr, xi, yr, yi]: [V; 4], [gr, gi, hr, hi]: [V; 4]| unsafe {
++            let h = splat(0.5);
++            let spectra = [(vmulq_f32(vaddq_f32(xr, yr), h), vmulq_f32(vsubq_f32(xi, yi), h)),
++                           (vmulq_f32(vaddq_f32(xi, yi), h), vmulq_f32(vsubq_f32(yr, xr), h))];
++            let cepstra = [(vmulq_f32(vaddq_f32(gr, hr), h), vmulq_f32(vsubq_f32(gi, hi), h)),
++                           (vmulq_f32(vaddq_f32(gi, hi), h), vmulq_f32(vsubq_f32(hr, gr), h))];
++            let one = |j: usize| {
++                let (gain, angle) = cepstra[j];
++                let gain = exp(vminq_f32(vmaxq_f32(gain, splat(-14.0)), splat(6.0)));
++                let mut turn = [0f32; 4];
++                let row = &turns[j][k..(k + 4).min(half + 1)];
++                turn[..row.len()].copy_from_slice(row);
++                let (s, c) = sin_cos(vaddq_f32(angle, load(turn.as_ptr())));
++                let (c, s) = (vmulq_f32(gain, c), vmulq_f32(gain, s));
++                let (a, b) = spectra[j];
++                (vmlsq_f32(vmulq_f32(a, c), b, s), vmlaq_f32(vmulq_f32(a, s), b, c))
++            };
++            [one(0), one(1)]
++        };
++        unsafe {
++            // Bins 0 and size / 2, which are their own mirrors and count only with their real part.
++            let own = |v: &[f32]| { let x = [v[0], v[half], 0.0, 0.0]; load(x.as_ptr()) };
++            let x = [own(re), own(im), own(re), own(im)];
++            let g = [own(cr), own(ci), own(cr), own(ci)];
++            let mut ends = [[0f32; 4]; 2];
++            for (e, k) in [(0, 0), (1, half)] {
++                let [(p, _), (r, _)] = bins(k, if e == 0 { x } else { x.map(|v| vdupq_n_f32(vgetq_lane_f32::<1>(v))) },
++                                            if e == 0 { g } else { g.map(|v| vdupq_n_f32(vgetq_lane_f32::<1>(v))) });
++                ends[e] = [vgetq_lane_f32::<0>(p), vgetq_lane_f32::<0>(r), 0.0, 0.0];
++            }
++            let mut k = 1;
++            while k < half {
++                // The last group goes over the middle: what it writes there is written again below, and its values were read.
++                let m = size - k - 3;
++                let (rk, ik, rm, im_) = (load(re.as_ptr().add(k)), load(im.as_ptr().add(k)), backwards(re.as_ptr().add(m)), backwards(im.as_ptr().add(m)));
++                let (gk, hk, gm, hm) = (load(cr.as_ptr().add(k)), load(ci.as_ptr().add(k)), backwards(cr.as_ptr().add(m)), backwards(ci.as_ptr().add(m)));
++                let [(p, q), (r, s)] = bins(k, [rk, ik, rm, im_], [gk, hk, gm, hm]);
++                vst1q_f32(re.as_mut_ptr().add(m), turned(vaddq_f32(p, s)));
++                vst1q_f32(im.as_mut_ptr().add(m), turned(vsubq_f32(q, r)));
++                vst1q_f32(re.as_mut_ptr().add(k), vsubq_f32(p, s));
++                vst1q_f32(im.as_mut_ptr().add(k), vnegq_f32(vaddq_f32(q, r)));
++                k += 4;
++            }
++            for (e, k) in [(0, 0), (1, half)] {
++                (re[k], im[k]) = (ends[e][0], -ends[e][1]);
++            }
++        }
++        fft.run(re, im);
++        let scale = 1.0 / size as f32;
++        let at = (f - 2 * from) * hop;
++        for (values, at, scale) in [(&*re, at, scale), (&*im, at + hop, -scale)] {
++            let sum = &mut sum[at..at + size];
++            for n in (0..size).step_by(4) {
++                unsafe {
++                    let p = sum.as_mut_ptr().add(n);
++                    let v = vmulq_f32(vmulq_f32(load(values.as_ptr().add(n)), splat(scale)), load(fft.window.as_ptr().add(n)));
++                    vst1q_f32(p, vaddq_f32(load(p), v));
++                }
++            }
++        }
++    }
++}
++
++/// signal::gaussian.
++pub fn gaussian(count: usize, seed: u32) -> Vec<f32> {
++    const PIECE: usize = 8192;
++    let mut out = vec![0f32; count.next_multiple_of(8)];
++    let whole = out.len();
++    let shared = Shared::new(&mut out);
++    run(whole.div_ceil(PIECE), &|i| {
++        let from = i * PIECE;
++        let out = unsafe { shared.part(from, PIECE.min(whole - from)) };
++        unsafe {
++            let uniform = |k: uint32x4_t| {
++                let state = vmlaq_u32(vdupq_n_u32(seed.wrapping_add(0x9E37_79B9)), vaddq_u32(k, vdupq_n_u32(1)), vdupq_n_u32(0x6D2B_79F5));
++                let z = vmulq_u32(veorq_u32(state, vshrq_n_u32::<15>(state)), vorrq_u32(state, vdupq_n_u32(1)));
++                let y = vmulq_u32(veorq_u32(z, vshrq_n_u32::<7>(z)), vorrq_u32(z, vdupq_n_u32(61)));
++                let z = veorq_u32(z, vaddq_u32(z, y));
++                vmulq_f32(vcvtq_f32_u32(vshrq_n_u32::<8>(veorq_u32(z, vshrq_n_u32::<14>(z)))), splat(1.0 / 16_777_216.0))
++            };
++            let steps: [u32; 4] = [0, 2, 4, 6];
++            let mut k = vaddq_u32(vld1q_u32(steps.as_ptr()), vdupq_n_u32(from as u32));
++            for eight in out.chunks_exact_mut(8) {
++                let radius = root(vmaxq_f32(vmulq_f32(splat(-2.0), ln(vsubq_f32(splat(1.0), uniform(k)))), splat(0.0)));
++                let (sin, cos) = sin_cos(vmulq_f32(splat((2.0 * PI) as f32), uniform(vaddq_u32(k, vdupq_n_u32(1)))));
++                vst2q_f32(eight.as_mut_ptr(), float32x4x2_t(vmulq_f32(radius, cos), vmulq_f32(radius, sin)));
++                k = vaddq_u32(k, vdupq_n_u32(8));
++            }
++        }
++    });
++    out.truncate(count);
++    out
++}
++
++/// signal::pulse_train.
++pub fn pulse_train(f0: &[f32], sample_rate: f32, hop: usize, limit: f32) -> Vec<f32> {
++    const STEPS: i64 = 1 << 24;
++    assert!(hop.is_multiple_of(4));
++    let frames = f0.len();
++    let knots: Vec<f32> = (0..=frames).map(|i| f0[i.min(frames - 1)].max(1.0).ln()).collect();
++    let ramp: Vec<f32> = (0..hop).map(|j| j as f32 / hop as f32).collect();
++    let mut out = vec![0f32; frames * hop];
++    let (mut frequency, mut within) = (vec![0f32; hop], vec![0f32; hop]);
++    let mut carried: i64 = 0;
++    for (t, out) in out.chunks_exact_mut(hop).enumerate() {
++        let start = carried.rem_euclid(STEPS) as f32 / STEPS as f32;
++        unsafe {
++            let (a, b) = (splat(knots[t]), splat(knots[t + 1]));
++            for j in (0..hop).step_by(4) {
++                let r = load(ramp.as_ptr().add(j));
++                vst1q_f32(frequency.as_mut_ptr().add(j), exp(vmlaq_f32(vmulq_f32(a, vsubq_f32(splat(1.0), r)), b, r)));
++            }
++        }
++        let mut sum = 0f64;
++        let step = 1.0 / f64::from(sample_rate);
++        for (w, f) in within.iter_mut().zip(&frequency) {
++            sum += f64::from(*f) * step;
++            *w = sum as f32;
++        }
++        for j in (0..hop).step_by(4) {
++            unsafe {
++                // Every value floored here is positive.
++                let floor = |x: V| vcvtq_f32_s32(vcvtq_s32_f32(x));
++                let (one, half) = (splat(1.0), splat(0.5));
++                let cycles = vaddq_f32(load(within.as_ptr().add(j)), splat(start));
++                let theta = vmulq_f32(splat((2.0 * PI) as f32), vsubq_f32(cycles, floor(cycles)));
++                let harmonics = vmaxq_f32(vmulq_f32(splat(limit * sample_rate), inverse(load(frequency.as_ptr().add(j)))), one);
++                let whole = floor(harmonics);
++                let below = vmulq_f32(splat(2.0), sin_cos(vmulq_f32(theta, half)).0);
++                let flat = vcltq_f32(vabsq_f32(below), splat(1e-6));
++                let peak = vmulq_f32(sin_cos(vmulq_f32(vaddq_f32(whole, half), theta)).0, inverse(vbslq_f32(flat, one, below)));
++                let core = vbslq_f32(flat, whole, vsubq_f32(peak, half));
++                let rest = vmulq_f32(vsubq_f32(harmonics, whole), sin_cos(vmulq_f32(vaddq_f32(whole, one), theta)).1);
++                let power = root(vmulq_f32(splat(2.0), inverse(harmonics)));
++                vst1q_f32(out.as_mut_ptr().add(j), vmulq_f32(vaddq_f32(core, rest), power));
++            }
++        }
++        let within = within[hop - 1];
++        carried += ((within - within.floor()) * STEPS as f32).round_ties_even() as i64;
++    }
++    out
++}
+diff --git a/crates/tts/src/signal.rs b/crates/tts/src/signal.rs
+index c0b64b1..e453570 100644
+--- a/crates/tts/src/signal.rs
++++ b/crates/tts/src/signal.rs
+@@ -16,8 +16,8 @@ const PHASE_STEPS: i64 = 1 << 24;
+ /// The frames go in pairs, each signal of one frame in the real part and of the other in the imaginary part of one FFT:
+ /// the windowed sources, the cepstra, and the filtered spectra transformed back, which are both real. So a pair takes
+ /// three transforms where a frame took three.
+-pub fn filter(source: &[f32], fft: &Fft, hop: usize, frames: usize, mut cepstrum: impl FnMut(usize, &mut [f32]),
+-              phase: Option<&dyn Fn(usize, usize) -> f32>) -> Vec<f32> {
++pub fn filter(source: &[f32], fft: &Fft, hop: usize, frames: usize, cepstrum: &(dyn Fn(usize, &mut [f32]) + Sync),
++              phase: Option<&(dyn Fn(usize, usize) -> f32 + Sync)>) -> Vec<f32> {
+     let size = fft.size;
+     let half = size / 2;
+     let (mut re, mut im, mut cr, mut ci) = (vec![0f32; size], vec![0f32; size], vec![0f32; size], vec![0f32; size]);
+@@ -85,6 +85,14 @@ pub fn filter(source: &[f32], fft: &Fft, hop: usize, frames: usize, mut cepstrum
+ /// model.pulse_train: a band-limited pulse train with unit power, the frequency interpolated between
+ /// frames in the log domain, the phase carried across frames in 24-bit fractions of a cycle.
+ pub fn pulse_train(f0: &[f32], sample_rate: f32, hop: usize, limit: f32) -> Vec<f32> {
++    #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++    return crate::neon::pulse_train(f0, sample_rate, hop, limit);
++    #[cfg(not(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4")))]
++    pulse_train_scalar(f0, sample_rate, hop, limit)
++}
++
++#[cfg_attr(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"), allow(dead_code))]
++pub fn pulse_train_scalar(f0: &[f32], sample_rate: f32, hop: usize, limit: f32) -> Vec<f32> {
+     let frames = f0.len();
+     let knots: Vec<f32> = (0..=frames).map(|i| f0[i.min(frames - 1)].max(1.0).ln()).collect();
+     let two_pi = (2.0 * PI) as f32;
+@@ -130,7 +138,11 @@ pub fn edge_gain(audio: &mut [f32], lead: usize, trail: usize, hop: usize) {
+     let quarter_trail = (trail * hop) as f32 / 4.0;
+     let end = audio.len() as f32;
+     let rise = |x: f32| 0.5 - 0.5 * (std::f32::consts::PI * x.clamp(0.0, 1.0)).cos();
+-    for (n, v) in audio.iter_mut().enumerate() {
++    // Past these samples from either end both rises are 1.
++    let head = ((2.0 * quarter_lead).ceil() as usize + 2).min(audio.len());
++    let tail = audio.len().saturating_sub((2.0 * quarter_trail).ceil() as usize + 2).max(head);
++    for n in (0..head).chain(tail..audio.len()) {
++        let v = &mut audio[n];
+         let position = n as f32;
+         let up = if quarter_lead > 0.0 { (position - quarter_lead) / quarter_lead.max(1.0) } else { 1.0 };
+         let down = if quarter_trail > 0.0 { (end - quarter_trail - position) / quarter_trail.max(1.0) } else { end - position };
+@@ -145,6 +157,14 @@ pub fn edge_gain(audio: &mut [f32], lead: usize, trail: usize, hop: usize) {
+ /// Standard normal noise from a small counter-based generator (not PyTorch's): value 2k and 2k + 1 from Box and Muller's
+ /// transform of uniform values 2k and 2k + 1, in float32.
+ pub fn gaussian(count: usize, seed: u32) -> Vec<f32> {
++    #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++    return crate::neon::gaussian(count, seed);
++    #[cfg(not(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4")))]
++    gaussian_scalar(count, seed)
++}
++
++#[cfg_attr(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"), allow(dead_code))]
++pub fn gaussian_scalar(count: usize, seed: u32) -> Vec<f32> {
+     // Uniform value k, in [0, 1) with 24 bits, so that 1 - u is never 0.
+     let uniform = |k: u32| {
+         let state = seed.wrapping_add(0x9E37_79B9).wrapping_add(0x6D2B_79F5u32.wrapping_mul(k + 1));
+@@ -177,9 +197,7 @@ pub fn phase_field(white: &[f32], bins: usize, smooth: usize, depth: f32, start:
+     let mut out = vec![0f32; steps * bins];
+     for s in 0..steps {
+         for (j, weight) in kernel.iter().enumerate() {
+-            for k in 0..bins {
+-                out[s * bins + k] += weight * white[(s + j) * bins + k];
+-            }
++            chibi_core::ops::add_scaled(&mut out[s * bins..(s + 1) * bins], &white[(s + j) * bins..(s + j + 1) * bins], *weight);
+         }
+         for k in 0..bins {
+             out[s * bins + k] *= depth * ramp[k];
+diff --git a/crates/yomi/src/model.rs b/crates/yomi/src/model.rs
+index 05ccc88..51866a0 100644
+--- a/crates/yomi/src/model.rs
++++ b/crates/yomi/src/model.rs
+@@ -62,6 +62,11 @@ impl Linear<'_> {
+     fn apply(&self, x: &[f32], rows: usize) -> Vec<f32> {
+         self.w.apply(x, self.b, rows, self.inputs, self.outputs)
+     }
++
++    #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++    fn apply_into(&self, x: &[f32], rows: usize, y: &mut [f32]) {
++        self.w.apply_into(x, self.b, rows, self.inputs, self.outputs, y);
++    }
+ }
+ 
+ struct Norm<'a> {
+@@ -86,6 +91,55 @@ struct Attention<'a> {
+ }
+ 
+ impl Attention<'_> {
++    /// x += the attention of norm(x) over `memory` [m, d], or over norm(x) itself, a few rows at a time and on every thread.
++    #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++    fn add_to(&self, x: &mut [f32], norm: &Norm, n: usize, memory: Option<(&[f32], usize)>) {
++        use chibi_core::attend::Memory;
++        use chibi_core::par::{Shared, piece, run};
++        let d = self.out.outputs;
++        let width = d / self.heads;
++        let m = memory.map_or(n, |(_, m)| m);
++        let mut keys = Memory::new(self.heads, width, m);
++        let mut queries = vec![0f32; n * d];
++        {
++            let (filling, queries, x) = (keys.filling(), Shared::new(&mut queries), &*x);
++            let size = piece(n, 32);
++            run(n.div_ceil(size), &|i| {
++                let (r, rows) = (i * size, size.min(n - i * size));
++                let y = norm.of(&x[r * d..(r + rows) * d]);
++                if memory.is_some() {
++                    return self.q.apply_into(&y, rows, unsafe { queries.part(r * d, rows * d) });
++                }
++                let mut qkv = vec![0f32; rows * 3 * d];
++                self.qkv.apply_into(&y, rows, &mut qkv);
++                for (l, row) in qkv.chunks_exact(3 * d).enumerate() {
++                    unsafe { queries.part((r + l) * d, d) }.copy_from_slice(&row[..d]);
++                    filling.put(r + l, &row[d..2 * d], &row[2 * d..]);
++                }
++            });
++            if let Some((source, _)) = memory {
++                let size = piece(m, 32);
++                run(m.div_ceil(size), &|i| {
++                    let (r, rows) = (i * size, size.min(m - i * size));
++                    let mut kv = vec![0f32; rows * 2 * d];
++                    self.kv.apply_into(&source[r * d..], rows, &mut kv);
++                    for (l, row) in kv.chunks_exact(2 * d).enumerate() {
++                        filling.put(r + l, &row[..d], &row[d..]);
++                    }
++                });
++            }
++        }
++        let (few, x) = (piece(n, 24), Shared::new(x));
++        run(n.div_ceil(few), &|i| {
++            let (r, rows) = (i * few, few.min(n - i * few));
++            let (mut mixed, mut y) = (vec![0f32; rows * d], vec![0f32; rows * d]);
++            keys.attend(&queries[r * d..], rows, 1.0 / (width as f32).sqrt(), &mut mixed);
++            self.out.apply_into(&mixed, rows, &mut y);
++            add(unsafe { x.part(r * d, rows * d) }, &y);
++        });
++    }
++
++    #[cfg(not(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4")))]
+     /// Multi-head attention of x [n, d] over `memory` [m, d], or over x itself.
+     fn apply(&self, x: &[f32], n: usize, memory: Option<(&[f32], usize)>) -> Vec<f32> {
+         let d = self.out.outputs;
+@@ -148,6 +202,28 @@ struct Layer<'a> {
+ }
+ 
+ impl Layer<'_> {
++    #[cfg(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4"))]
++    fn apply(&self, x: &mut [f32], n: usize, memory: Option<(&[f32], usize)>) {
++        use chibi_core::par::{Shared, piece, run};
++        self.self_attn.add_to(x, &self.norm1, n, None);
++        if let Some((norm, attention)) = &self.cross {
++            attention.add_to(x, norm, n, memory);
++        }
++        let d = self.linear1.inputs;
++        let (size, x) = (piece(n, 32), Shared::new(x));
++        run(n.div_ceil(size), &|i| {
++            let (r, rows) = (i * size, size.min(n - i * size));
++            let x = unsafe { x.part(r * d, rows * d) };
++            let mut h = vec![0f32; rows * self.linear1.outputs];
++            let mut y = self.ff_norm.of(x);
++            self.linear1.apply_into(&y, rows, &mut h);
++            chibi_core::neon::relu(&mut h);
++            self.linear2.apply_into(&h, rows, &mut y);
++            add(x, &y);
++        });
++    }
++
++    #[cfg(not(all(target_arch = "arm", target_feature = "neon", target_feature = "vfp4")))]
+     fn apply(&self, x: &mut [f32], n: usize, memory: Option<(&[f32], usize)>) {
+         let a = self.self_attn.apply(&self.norm1.of(x), n, None);
+         add(x, &a);

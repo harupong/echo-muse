@@ -152,19 +152,23 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## 6. `chibi-runtime` & `chibi-asr` (Japanese wake word)
+## 6. `chibi-runtime`, `chibi-asr`, `chibi-yomi` & `chibi-tts` (Japanese wake word and voice)
 
 - **Sources**:
   - <https://github.com/simulacra-inc/chibi-runtime> (commit `bb96ae281328cd475a12f19dbeff5b04fd86e46e`), Copyright 2026 Sakasegawa
   - <https://github.com/simulacra-inc/chibi-asr> (model weights `chibi-asr-int4.gguf`)
+  - <https://huggingface.co/simulacra-inc/chibi-yomi> (model weights `chibi-yomi-int4.gguf`, word list `words.tsv`)
+  - <https://huggingface.co/simulacra-inc/chibi-tts> (model weights `chibi-tts-int4.gguf`)
 - **Used in**:
   - `app/src/main/jniLibs/armeabi-v7a/libchibi_wakeword.so` (`chibi-core` and `chibi-asr` crates, **modified** by `native/chibi_wakeword/chibi-runtime-neon.patch` and `native/chibi_wakeword/chibi-runtime-live.patch`; the patches quote parts of the original source)
   - `assets/chibi-asr-int4.gguf` in the built APK. The weights are not part of this repository; the build adds them, unmodified, when they are present under `downloads/`
+  - `app/src/main/jniLibs/armeabi-v7a/libchibi_tts.so` (`chibi-core`, `chibi-yomi` and `chibi-tts` crates, **modified** by `native/chibi_tts/chibi-runtime-tts-neon.patch`; the patch quotes parts of the original source)
+  - The `chibi-yomi` and `chibi-tts` files are neither part of this repository nor of the APK; the app downloads them, unmodified, at the user's request
 - **License**: Apache License 2.0 (<http://www.apache.org/licenses/LICENSE-2.0>)
 
 ---
 
-## 7. Rust Crates Linked into `libchibi_wakeword.so`
+## 7. Rust Crates Linked into `libchibi_wakeword.so` and `libchibi_tts.so`
 
 | Crate | Version | License | Copyright |
 | :--- | :--- | :--- | :--- |
