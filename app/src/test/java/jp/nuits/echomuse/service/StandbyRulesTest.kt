@@ -3,6 +3,8 @@ package jp.nuits.echomuse.service
 import jp.nuits.echomuse.alert.ActiveAlert
 import jp.nuits.echomuse.alert.AlertKind
 import jp.nuits.echomuse.alert.AlertSnapshot
+import jp.nuits.echomuse.wakeword.WakeWordSettings
+import jp.nuits.echomuse.wakeword.WakeWordStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -48,6 +50,17 @@ class StandbyRulesTest {
         val afterCall = standby.copy(postHangupGuardUntilElapsedMs = 5_001)
         assertFalse(afterCall.listens())
         assertTrue(afterCall.listens(now = 5_001))
+    }
+
+    /** The kana engine hears timer requests, which need no Muse. */
+    @Test fun listensForTimersWhileMuseSleeps() {
+        val kana = WakeWordStatus.resolve(WakeWordSettings(lastSyncedMuseName = "きなこ"), chibiAvailable = true)
+        for ((name, state) in closedStates) {
+            assertEquals(name, name == "suspended", state.copy(wakeWord = kana).listens())
+            assertFalse(name, state.copy(wakeWord = kana).startsCallOnWakeWord)
+            assertFalse(name, state.takesTimersAfterWakeWord)
+        }
+        assertFalse(standby.copy(wakeWord = kana, postHangupGuardUntilElapsedMs = 5_001).listens())
     }
 
     @Test fun aRingingAlertCanBeStoppedByVoiceAnywhere() {

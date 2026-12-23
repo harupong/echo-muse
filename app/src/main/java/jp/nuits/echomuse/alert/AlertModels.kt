@@ -39,6 +39,14 @@ data class TimerEntry(
     val displayLabel: String
         get() = label.ifBlank { if (alertKind == AlertKind.ALARM) "アラーム" else "タイマー" }
 
+    /** Tells unnamed timers apart by what they were set for. */
+    val listLabel: String
+        get() = if (label.isBlank() && alertKind == AlertKind.TIMER) {
+            "${AlertFormatters.formatDurationJa(durationSec)}タイマー"
+        } else {
+            displayLabel
+        }
+
     fun remainingMs(nowElapsedMs: Long): Long =
         (triggerAtElapsedMs - nowElapsedMs).coerceAtLeast(0L)
 

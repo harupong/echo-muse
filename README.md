@@ -13,7 +13,7 @@ Muse Gadget プロトコル（BLE Community Pairing v5、`Noise_XX_25519_AESGCM_
 | `app/src/main/java/jp/nuits/echomuse/audio/` | Echo Muse 固有の 24kHz モノラル `AudioRecord` マイク入力（`AndroidMic24kCapture`）、24kHz PCM 合成チャイム（`EarconPlayer`：検知・接続完了・終了） |
 | `app/src/main/java/jp/nuits/echomuse/service/` | 常駐 ForegroundService（`EchoMuseService`）、音量・明るさ・メディア再生・表示カード・端末状態（`echomuse.health`）・`sound.play` のコマンド連携、`CommandPermissions`、`MediaControls`、ADB 制御用 `AdminCommandReceiver`（`android.permission.DUMP` 保護） |
 | `native/chibi_wakeword/` / `scripts/build_chibi_wakeword.py` | 任意の日本語名で呼び出すための `chibi-asr` ストリーミングかな認識器（Rust、NEON 最適化パッチ込み）を `armeabi-v7a` 向け `libchibi_wakeword.so` としてビルドする JNI ブリッジ |
-| `app/src/main/java/jp/nuits/echomuse/wakeword/` | ウェイクワード検出（日本語名の `ChibiWakeWordDetector` と、SDK の「Hey Muse」を包む `MuseWakeWord`）、読みの解決、設定の保存、無音時に推論を止める音量ゲート、通話へ引き継ぐ先読みバッファー |
+| `app/src/main/java/jp/nuits/echomuse/wakeword/` | ウェイクワード検出（日本語名の `ChibiWakeWordDetector` と、SDK の「Hey Muse」を包む `MuseWakeWord`）、読みの解決、設定の保存、無音時に推論を止める音量ゲート、小さな声の音量補正、通話へ引き継ぐ先読みバッファー |
 | `app/src/main/java/jp/nuits/echomuse/alert/` | 端末内で動くタイマー・目覚ましアラーム・リマインダー表示（`timer.*` / `alarm.*` / `alert.*` コマンド、保存、`AlarmManager` 予約）。通信が切れていても鳴動し、画面から手動でペアリングを解除したときだけ消去する |
 | `app/src/main/java/jp/nuits/echomuse/ui/` | Echo Show 5 の 960×480 横長タッチ画面向け UI（四辺外周シグナルフレーム＋左右2カラム構成、焼き付き防止モーション、夜間減光モード） |
 | `scripts/set-sdk-token.ps1` | PC から ADB 経由で SDK トークン（`mgst_...`）の登録と BLE ペアリング受付開始を行う補助スクリプト |
@@ -66,7 +66,34 @@ Echo Muse を画面に表示した状態で依頼します。最初の利用時�
 
 Muse の名前がかなの場合、その名前がそのままウェイクワードになります（名前を変えると自動で追従します）。漢字や英字の名前では、設定画面の「読みを編集」で読みをかなまたはローマ字で登録します。
 
-反応するのは、名前が話し始めに来たときと「ねえ」「ヘイ」「おい」「あの」の直後だけです。「大きな声」（オオ**キナコ**エ）のように、ほかの言葉の途中に含まれる場合は反応しません。聞き取った内容は通常ログに残りません。調査時だけ `adb shell setprop log.tag.ChibiWakeWord VERBOSE` で出力できます。
+反応するのは、名前が話し始めに来たときと「ねえ」「ヘイ」「おい」「おーい」「あの」「ちょっと」の直後だけです。「大きな声」（オオ**キナコ**エ）のように、ほかの言葉の途中に含まれる場合は反応しません。聞き取った内容は通常ログに残りません。調査時だけ `adb shell setprop log.tag.ChibiWakeWord VERBOSE` で出力できます。
+
+呼びかけに気づきにくいとき、または誤って反応するときは、設定画面の「日本語ウェイクワードの感度」を変えます。名前をそのまま聞き取れた場合は感度に関係なく反応し、聞き間違えた場合の一致スコアが次の値以上なら反応します。値は「きなこ」を、Echo Show 5 の録音と合成音声で、最大 32 dB 小さくした場合まで含めて試した結果（聞き間違えた呼びかけ 0.47〜0.67、ごく小さい呼びかけ 0.2〜0.4、似た音の「機内コード」「ひな子さん」0.43 以下、「きのこ」0.19 以下、雑音 0.001 以下）から決めました。
+
+| 感度 | 必要なスコア |
+| --- | --- |
+| 低 | 0.60 |
+| 標準（初期値） | 0.45 |
+| 高 | 0.35 |
+
+離れた場所からの小さな声も聞き取れるように、部屋の静かさに合わせて話し声とみなす音量を決め（おおむね -64〜-46 dBFS）、認識モデルに渡す音声だけを最大 26 dB 大きくします。Muse に送る音声は録音したままです。
+
+### 呼び出しやすいウェイクワードの選び方
+
+Chibi-ASR は汎用のかな認識器のため、名前の音の構造によって遠距離（キッチンなど）での反応率が大きく変わります。安定した呼び出しには次の特徴を満たす名前が有利です。
+
+- **4〜5 モーラ以上の長さがあること**: 3 モーラ（「きなこ」など）は遠距離で 1 文字欠けるだけでスコアが大きく落ちます。4〜5 モーラあると多少の崩れに強くなります。
+- **語頭にエネルギーの強い音（強母音・有声音・濁音）があること**: 「ア・オ・エ」などの母音や「ド・バ・ガ・マ・モ・ラ」などの有声音始まりは、遠距離でも音量ゲートを起こしやすく語頭が消えにくくなります。逆に「キ・チ・シ・ヒ」などの無声音始まりは遠距離で真っ先に落ちやすくなります。
+- **半濁音（パ・ピ・プ・ペ・ポ）を避けること**: 日本語の `/p/` は無声音かつ出現頻度が低いため、Chibi-ASR で「ホ・オ・コ・ト」などに誤認識されやすい傾向があります（実機では「ポムポム」が「オモコム」「ホムトムコム」「ホーム」と読まれ不発になりやすくなりました）。
+- **音のメリハリがあり日常会話と被りにくいこと**: 破裂音・摩擦音・濁音の切り替わりがあり、普段の会話に出にくい語（例: 「アレクサ」「アルパカ」「ドラえもん」「アンパンマン」など）は誤起動を抑えつつ反応率を保ちやすくなります。
+
+Muse 側で名前を変更した場合、自動追従が有効であれば Echo Muse アプリを再起動すると制御リンク接続時に新しい名前へ自動で切り替わります。
+
+### 声だけで使えるタイマー
+
+名前に続けて「きなこ、3分タイマーかけて」「10秒タイマー」「1時間半のタイマー」「タイマー止めて」のように言うと、Muse に接続せず端末だけでタイマーを操作します。通信が切れているときや Muse の休止中も使えます。「タイマー」という言葉と時間（止めるときは「止めて」「キャンセル」など）を聞き取れた場合だけが対象で、それ以外の依頼や、どのタイマーを止めるか決められない場合は、名前からの音声をそのまま Muse に渡します。
+
+待機画面の時計アイコン（休止中の画面では右上の「タイマー」）からは、1・3・5・10・15分、または1〜180分の指定で、触ってセットできます。動いているタイマーの表示に触れると一覧が開き、1件ずつ、またはまとめてキャンセルできます。
 
 認識モデル `chibi-asr-int4.gguf`（約 18 MB）は Git に含めていません。`downloads/chibi-models/chibi-asr-int4.gguf` に置いてビルドすると APK に同梱され、置かなければ「Hey Muse」で待ち受けます。
 
@@ -75,6 +102,7 @@ Muse の名前がかなの場合、その名前がそのままウェイクワー
 ```powershell
 adb shell am broadcast -a jp.nuits.echomuse.ACTION_SET_WAKEWORD -n jp.nuits.echomuse/.service.AdminCommandReceiver --es engine chibi --ez follow true
 adb shell am broadcast -a jp.nuits.echomuse.ACTION_SET_WAKEWORD -n jp.nuits.echomuse/.service.AdminCommandReceiver --es kana きなこ --es aliases キラコ,キナゴ
+adb shell am broadcast -a jp.nuits.echomuse.ACTION_SET_WAKEWORD -n jp.nuits.echomuse/.service.AdminCommandReceiver --es sensitivity high
 ```
 
 ## 電波法・運用上の注意

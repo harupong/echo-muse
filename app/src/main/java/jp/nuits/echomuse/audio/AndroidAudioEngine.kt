@@ -63,9 +63,21 @@ object EarconPlayer {
         )
     }
 
+    // Two quick high notes (E6 -> A6, ~240ms) when a timer was set or stopped on the device itself
+    private val confirmChimePcm: ByteArray by lazy {
+        synthesize(
+            totalDurationMs = 240,
+            tones = listOf(
+                ToneSpec(freqHz = 1318.51, durationMs = 90, startOffsetMs = 0, amplitude = 0.42, decayRate = 10.0),
+                ToneSpec(freqHz = 1760.00, durationMs = 150, startOffsetMs = 90, amplitude = 0.42, decayRate = 9.0),
+            ),
+        )
+    }
+
     fun playWakeChime() = playPcmAsync(wakeChimePcm)
     fun playReadyChime() = playPcmAsync(readyChimePcm)
     fun playEndChime() = playPcmAsync(endChimePcm)
+    fun playConfirmChime() = playPcmAsync(confirmChimePcm)
 
     private fun synthesize(totalDurationMs: Int, tones: List<ToneSpec>): ByteArray {
         val totalSamples = (SAMPLE_RATE * totalDurationMs) / 1000

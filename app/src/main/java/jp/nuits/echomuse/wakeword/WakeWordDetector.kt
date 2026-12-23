@@ -20,6 +20,23 @@ enum class WakeWordEngineType(val code: String) {
 }
 
 /**
+ * How sure the kana engine must be when it did not read the name letter by letter. Measured with "きなこ" behind
+ * [SpeechGain], on recordings of the Echo Show 5 and on synthetic voices, down to 32 dB softer: misread calls scored
+ * 0.47 to 0.67 ("キナカ", "キラコ", "キノコ"), the faintest of them 0.2 to 0.4; names and words that sound alike 0.43 at most
+ * ("キナイコード", "ヒナコ"), the word キノコ 0.19, and noise 0.001.
+ */
+enum class KanaSensitivity(val code: String, val scoreThreshold: Float) {
+    LOW("low", 0.60f),
+    STANDARD("standard", 0.45f),
+    HIGH("high", 0.35f),
+    ;
+
+    companion object {
+        fun fromCode(code: String?): KanaSensitivity? = entries.firstOrNull { it.code == code?.trim()?.lowercase() }
+    }
+}
+
+/**
  * Where the audio around a detected wake word lies, on the `elapsedRealtime` capture clock, so that a
  * request spoken in the same breath can be handed to Muse. See [OneBreathGate].
  */

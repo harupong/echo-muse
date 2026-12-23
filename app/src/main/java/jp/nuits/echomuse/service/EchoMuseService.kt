@@ -59,6 +59,7 @@ import jp.nuits.echomuse.alert.AlertAlarmScheduler
 import jp.nuits.echomuse.alert.AlertClock
 import jp.nuits.echomuse.alert.AlertCommandHandler
 import jp.nuits.echomuse.alert.AlertEngine
+import jp.nuits.echomuse.alert.AlertErrorCode
 import jp.nuits.echomuse.alert.AlertFormatters
 import jp.nuits.echomuse.alert.AlertKind
 import jp.nuits.echomuse.alert.AlertSnapshot
@@ -74,9 +75,11 @@ import jp.nuits.echomuse.audio.EarconPlayer
 import jp.nuits.echomuse.ui.MainActivity
 import jp.nuits.echomuse.wakeword.ChibiModelStore
 import jp.nuits.echomuse.wakeword.ChibiWakeWordDetector
+import jp.nuits.echomuse.wakeword.KanaSensitivity
+import jp.nuits.echomuse.wakeword.LocalTimerCommand
 import jp.nuits.echomuse.wakeword.MuseWakeWord
-import jp.nuits.echomuse.wakeword.OneBreathGate
 import jp.nuits.echomuse.wakeword.PreRollFrameBuffer
+import jp.nuits.echomuse.wakeword.WakeFollowUpGate
 import jp.nuits.echomuse.wakeword.WakeHandoff
 import jp.nuits.echomuse.wakeword.WakeVadGate
 import jp.nuits.echomuse.wakeword.WakeWordDetector
@@ -144,6 +147,9 @@ enum class ErrorSeverity {
     AUTH_REQUIRED,
 }
 
+/** Something to show for a few seconds. [id] tells two notices of the same text apart. */
+data class UiNotice(val id: Long, val text: String, val postedAtElapsedMs: Long)
+
 data class EchoMuseUiState(
     val initialized: Boolean = false,
     val hasMicPermission: Boolean = false,
@@ -166,6 +172,8 @@ data class EchoMuseUiState(
     val wakeSensitivity: WakeSensitivity = WakeSensitivity.DEFAULT,
     val wakeWord: WakeWordStatus = WakeWordStatus.resolve(WakeWordSettings(), chibiAvailable = true),
     val wakeListeningActive: Boolean = false,
+    /** The wake word was heard, and it is being decided what it leads to. */
+    val wakeFollowUpActive: Boolean = false,
     val hardwareMicMuted: Boolean = false,
     val micRms: Int = 0,
     val lastWakeScore: Float = 0f,
@@ -185,6 +193,7 @@ data class EchoMuseUiState(
     val setupOverrideStep: Int? = null, // null = automatic, 1 = Token step, 2 = BLE Pairing step
     val postHangupGuardUntilElapsedMs: Long = 0L,
     val alertSnapshot: AlertSnapshot = AlertSnapshot(),
+    val notice: UiNotice? = null,
 ) {
     internal fun observeVm(owner: String, vmId: String, suspended: Boolean): EchoMuseUiState {
         if (!isPaired || pairedOwnerKey != owner || linkConnected) return this
@@ -344,13 +353,8 @@ object EchoMuseRuntime {
     private const val WAKE_CHIME_MUTE_MS = 340L
     private const val READY_CHIME_MUTE_MS = 190L
 
-    private val SPEECH_RMS = WakeVadGate.rmsOf(WakeVadGate.THRESHOLD_DBFS)
-
     /** Pauses within a request are shorter. */
     private const val SPEECH_PAUSE_MS = 700L
-
-    /** A safety net only: [OneBreathGate] decides sooner. */
-    private const val WAKE_HOLD_MS = OneBreathGate.MAX_WAIT_MS + 160L
     private const val PENDING_END_CALL_TTL_MS = 10 * 60_000L
     private const val AVATAR_SYNC_INTERVAL_MS = 10_000L
     private const val CALL_AVATAR_SYNC_INTERVAL_MS = 2_000L
@@ -384,17 +388,16 @@ object EchoMuseRuntime {
             }
         },
     )
-    private val preRollBuffer = PreRollFrameBuffer()
+
+    /** 6 s: the wake word, the time to hear it, and [WakeFollowUpGate.MAX_WAIT_MS]. */
+    private val preRollBuffer = PreRollFrameBuffer(maxPreRollFrames = 150)
+    private val nextNoticeId = AtomicLong(0L)
     private val detectorResetRequested = AtomicBoolean(false)
     private val wakeWordLock = Any()
     private var wakeWordStore: WakeWordSettingsStore? = null
 
     /** Whose name `lastSyncedMuseName` is; empty while it is as read from disk. Guarded by [wakeWordLock]. */
     private var museNameOwnerKey = ""
-
-    /** The call was started by a wake word of which it is not yet known whether a request follows at once. */
-    @Volatile
-    private var wakeDecisionPending = false
 
     /** The request came in one breath with the wake word. */
     @Volatile
@@ -420,6 +423,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 - Use `media.play`, `media.pause`, `media.next`, `media.previous`, and `media.now_playing` for the active Android media player. Use pause for stop requests. These commands cannot launch a player.
 - On permission_required, explain the requested access and ask the user to allow it and return to Echo Muse. On permission_pending, wait for the user. Do not repeat the command or claim success. The device retries once on return and displays the result locally.
 - Arguments are type-checked: send integers and booleans as JSON numbers and booleans, never as strings, and omit optional arguments instead of sending null.
+- Some timer requests spoken right after the wake word are carried out by the device itself, without a call. `timer.list` shows those timers too.
 - Local timers: ALWAYS use `timer.start`, `timer.list`, and `timer.cancel` for countdown timers (e.g. cooking or 3-minute cup noodles). Timers run locally on Echo Show 5 and ring reliably even offline. Briefly repeat `confirm_ja` back to the user.
 - Alarms (wake-up / bedside): ALWAYS use `alarm.set` (`time` "HH:MM" local 24h, optional `label`, optional `repeat`: none/daily/weekdays/weekends or e.g. "mon,wed,fri"), `alarm.list`, and `alarm.cancel` (`id`, `time`, `label`, or `all=true`) for clock-time alarms such as "明日7時に起こして" or "平日は毎朝6時半". Alarms ring locally at the device's local time even offline, with a gentle rising sound. Snoozing an alarm defaults to 9 minutes; dismissing one ringing occurrence never cancels future repeats. If `alarm.cancel` fails with `ambiguous`, ask the user which of `payload.matches` to cancel. Briefly repeat `confirm_ja` back to the user.
 - Date/time reminders: Manage scheduled reminders (e.g. "12/22 10時に買い出し") in Muse's own reminder/schedule system (do NOT use `timer.start` or `alarm.set` for calendar reminders). When the reminder becomes due, call `alert.notify` on Echo Show 5 to chime and show a full-screen reminder card.
@@ -675,8 +679,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     }
 
     /**
-     * Applies [change] at once: the audio loop picks up a new name between two frames, and another engine
-     * by replacing its detector.
+     * Applies [change] at once: the audio loop picks up a new name or sensitivity between two frames, and
+     * another engine by replacing its detector.
      */
     fun updateWakeWordSettings(retryChibi: Boolean = false, change: (WakeWordSettings) -> WakeWordSettings) {
         synchronized(wakeWordLock) {
@@ -712,7 +716,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             TAG,
             "Wake word: engine=${status.engine} phrase=${status.phrase} museName=${status.settings.lastSyncedMuseName} " +
                 "targetKana=${status.target.targetKana} candidates=${status.target.allCandidates} " +
-                "follow=${status.settings.followMuseName}",
+                "follow=${status.settings.followMuseName} sensitivity=${status.settings.kanaSensitivity.code}",
         )
     }
 
@@ -1036,8 +1040,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     }
 
     /**
-     * Starts a call. With a [handoff] it was the kana engine that heard its wake word, some time ago: the audio
-     * since then is kept, and [settleWakeHandoff] decides whether it holds a request.
+     * Starts a call. With a [handoff] a request already followed the wake word: Muse gets the audio since then.
+     * Else the wake chime asks for one, and what was said before it is not sent.
      * Returns whether this started a call.
      */
     fun startVoiceCall(handoff: WakeHandoff? = null): Boolean {
@@ -1077,8 +1081,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
         closeSoundPlayer()
 
-        oneBreathCall = false
-        wakeDecisionPending = handoff != null
+        oneBreathCall = handoff != null
         if (handoff == null) {
             // Discard pre-wake audio so the spoken "Hey Muse" wake phrase (and local wake chime)
             // is never transmitted to Muse as a user chat utterance.
@@ -1090,7 +1093,6 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             preRollBuffer.startCapture(
                 includePreRoll = true,
                 preRollFromElapsedMs = handoff.wakeStartMs,
-                holdUntilElapsedMs = SystemClock.elapsedRealtime() + WAKE_HOLD_MS,
             )
         }
         detectorResetRequested.set(true)
@@ -1606,26 +1608,32 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     /** The chime for "speak now", unless the user already does. */
     private fun signalReady() {
         val now = SystemClock.elapsedRealtime()
-        if (wakeDecisionPending || (oneBreathCall && now - lastSpeechElapsedMs < SPEECH_PAUSE_MS)) return
+        if (oneBreathCall && now - lastSpeechElapsedMs < SPEECH_PAUSE_MS) return
         preRollBuffer.muteUntil(now + READY_CHIME_MUTE_MS)
         EarconPlayer.playReadyChime()
     }
 
-    /** Keeps the wake word and what follows it if that is a request; else drops it and asks for one. */
-    private fun settleWakeHandoff(decision: OneBreathGate.Decision) {
-        when (decision) {
-            OneBreathGate.Decision.PENDING -> return
-            OneBreathGate.Decision.ONE_BREATH -> {
-                oneBreathCall = true
-                preRollBuffer.releaseHold()
+    /** Sets or stops a timer if that was the request, else hands over to Muse. */
+    private fun settleWakeWord(decision: WakeFollowUpGate.Decision) {
+        val handoff = when (decision) {
+            WakeFollowUpGate.Decision.Pending -> return
+            is WakeFollowUpGate.Decision.Timer -> {
+                if (runLocalTimerCommand(decision.command)) return
+                Log.i(TAG, "Wake word handoff: reason=timer_undecided")
+                decision.handoff
             }
-            OneBreathGate.Decision.BARE_WAKE_WORD -> {
-                preRollBuffer.discardAndMute(SystemClock.elapsedRealtime() + WAKE_CHIME_MUTE_MS)
-                EarconPlayer.playWakeChime()
+            is WakeFollowUpGate.Decision.Call -> {
+                // Why it was no timer, never what was said.
+                Log.i(TAG, "Wake word handoff: reason=${decision.reason.code}")
+                decision.handoff
             }
         }
-        wakeDecisionPending = false
-        Log.i(TAG, "Wake word handoff: $decision")
+        if (_state.value.startsCallOnWakeWord) {
+            startVoiceCall(handoff)
+        } else {
+            EarconPlayer.playEndChime()
+            postNotice("Muse は休止中です。声で使えるのは「3分タイマー」などのタイマーだけです")
+        }
     }
 
     fun hangupCall(reason: String = "user_hangup", playEndChime: Boolean = true) {
@@ -1959,6 +1967,52 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
         applyAlertEffects(effects)
         return res
+    }
+
+    /** Shows [text] over whatever is on screen for a few seconds. */
+    private fun postNotice(text: String) {
+        val notice = UiNotice(nextNoticeId.incrementAndGet(), text, SystemClock.elapsedRealtime())
+        _state.update { it.copy(notice = notice) }
+    }
+
+    /**
+     * Carries out a timer request made by voice or on screen without Muse, and confirms it by sound and on screen. False when only Muse can
+     * settle which timer was meant.
+     */
+    internal fun runLocalTimerCommand(command: LocalTimerCommand): Boolean = when (command) {
+        is LocalTimerCommand.Start -> {
+            val res = startTimerLocal(command.seconds)
+            Log.i(TAG, "Local timer start: ${command.seconds}s -> ${res.timer?.id ?: res.errorCode?.wire ?: res.error}")
+            if (res.ok) {
+                EarconPlayer.playConfirmChime()
+                postNotice(res.confirmJa)
+            } else {
+                EarconPlayer.playEndChime()
+                postNotice(describeTimerFailure(res))
+            }
+            true
+        }
+        is LocalTimerCommand.Cancel -> {
+            val timers = _state.value.alertSnapshot.timers
+            val named = command.seconds?.let { wanted -> timers.filter { it.durationSec == wanted } }
+            val res = when {
+                timers.isEmpty() || command.all -> cancelTimerLocal(cancelAll = true)
+                named == null -> cancelTimerLocal()
+                named.size == 1 -> cancelTimerLocal(id = named.single().id)
+                else -> TimerCancelResult(ok = false, errorCode = AlertErrorCode.AMBIGUOUS)
+            }
+            Log.i(TAG, "Local timer cancel: $command of ${timers.size} -> ${res.errorCode?.wire ?: "${res.cancelled.size} cancelled"}")
+            if (res.ok) {
+                if (res.cancelled.isEmpty()) EarconPlayer.playEndChime() else EarconPlayer.playConfirmChime()
+                postNotice(res.confirmJa)
+            }
+            res.ok
+        }
+    }
+
+    internal fun describeTimerFailure(res: TimerStartResult): String = when (res.errorCode) {
+        AlertErrorCode.LIMIT_REACHED -> "同時に使えるタイマーは${AlertEngine.MAX_ACTIVE_TIMERS}件までです"
+        else -> "タイマーを開始できませんでした"
     }
 
     fun postAlertNotification(
@@ -2672,6 +2726,23 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
      * command either is refused here or has its effect cleared there.
      */
     private fun executeAlertCommand(name: String, params: JSONObject, ownerKey: String?): JSONObject {
+        Log.i(TAG, "Alert command $name: ${AlertCommandHandler.summarize(params)}")
+        val payload = try {
+            runAlertCommand(name, params, ownerKey)
+        } catch (e: CommandFailure) {
+            Log.w(TAG, "Alert command $name refused: ${AlertCommandHandler.summarize(e)}")
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Alert command $name failed", e)
+            throw e
+        }
+        Log.i(TAG, "Alert command $name done: ${AlertCommandHandler.summarize(payload)}")
+        // Muse may say so late or not at all, so the screen confirms it, also during a call.
+        if (name == "timer.start") postNotice(payload.getString("confirm_ja"))
+        return payload
+    }
+
+    private fun runAlertCommand(name: String, params: JSONObject, ownerKey: String?): JSONObject {
         val (payload, effects) = synchronized(alertSyncLock) {
             if (ownerKey == null || store?.matchesPairing(ownerKey) != true) {
                 throw CommandFailure("unpaired", "unpaired")
@@ -2824,7 +2895,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         val status = _state.value.wakeWord
         if (status.engine == WakeWordEngineType.CHIBI_KANA) {
             val detector = appContext?.let { ChibiModelStore.prepare(it) }
-                ?.let { ChibiWakeWordDetector.open(it, status.target) }
+                ?.let { ChibiWakeWordDetector.open(it, status.target, status.settings.kanaSensitivity) }
             if (detector != null) {
                 logWakeWord(status)
                 return detector
@@ -2854,7 +2925,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 try {
                     var wake = openWakeWordDetector()
                     detector = wake
-                    val oneBreathGate = OneBreathGate()
+                    val followUpGate = WakeFollowUpGate()
                     record = AndroidMic24kCapture().openRecord()
                     record.startRecording()
 
@@ -2911,10 +2982,11 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             detector = wake
                         }
                         val chibi = wake as? ChibiWakeWordDetector
-                        chibi?.updateTarget(wakeWord.target)
+                        chibi?.update(wakeWord.target, wakeWord.settings.kanaSensitivity)
 
                         if (detectorResetRequested.compareAndSet(true, false)) {
                             wake.reset()
+                            followUpGate.cancel()
                         }
 
                         val curState = _state.value
@@ -2928,18 +3000,12 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
                         if (chibi != null) {
                             val rms = WakeVadGate.rms(frameShorts, 0, readTotal)
-                            if (rms >= SPEECH_RMS) lastSpeechElapsedMs = nowElapsed
-                            oneBreathGate.observe(rms, nowElapsed)
-                            if (!callActive) {
-                                oneBreathGate.cancel()
-                                if (shouldDetect) {
-                                    preRollBuffer.pushFrame(
-                                        AndroidMic24kCapture.shortsToLittleEndianBytes(frameShorts, readTotal),
-                                        nowElapsed,
-                                    )
-                                }
-                            } else if (oneBreathGate.isPending) {
-                                settleWakeHandoff(oneBreathGate.decide(nowElapsed))
+                            if (followUpGate.observe(rms, nowElapsed)) lastSpeechElapsedMs = nowElapsed
+                            if (!callActive && shouldDetect) {
+                                preRollBuffer.pushFrame(
+                                    AndroidMic24kCapture.shortsToLittleEndianBytes(frameShorts, readTotal),
+                                    nowElapsed,
+                                )
                             }
                         }
 
@@ -2957,25 +3023,52 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
                         if (woke && !isCallActive) {
                             val handoff = wake.takeHandoff()
-                            wake.reset()
                             val stoppedRinging = dismissRingingAlerts()
-                            if (_state.value.startsCallOnWakeWord) {
-                                // The audio since the wake word is full of the alarm or the sound that was playing.
-                                val playingSound = runtimeSoundPlayer.state == SoundPlayer.State.BUSY
-                                val kept = handoff.takeIf { !stoppedRinging && !playingSound }
-                                if (startVoiceCall(kept) && kept != null) {
-                                    oneBreathGate.start(kept, SystemClock.elapsedRealtime())
+                            // The audio since the wake word is full of the alarm or the sound that was playing.
+                            val playingSound = runtimeSoundPlayer.state == SoundPlayer.State.BUSY
+                            if (chibi != null && handoff != null && !stoppedRinging && !playingSound &&
+                                _state.value.takesTimersAfterWakeWord
+                            ) {
+                                followUpGate.start(handoff, nowElapsed)
+                                wakeDisplayAndBringToFront()
+                            } else {
+                                if (chibi != null) {
+                                    Log.i(
+                                        TAG,
+                                        "Wake word handoff: reason=not_read stoppedRinging=$stoppedRinging " +
+                                            "playingSound=$playingSound position=${handoff != null}",
+                                    )
                                 }
-                            } else if (stoppedRinging) {
-                                EarconPlayer.playEndChime()
+                                wake.reset()
+                                if (_state.value.startsCallOnWakeWord) {
+                                    startVoiceCall()
+                                } else if (stoppedRinging) {
+                                    EarconPlayer.playEndChime()
+                                }
                             }
+                        }
+
+                        if (followUpGate.isPending) {
+                            if (chibi == null || !shouldDetect || isCallActive || _state.value.alertSnapshot.hasRingingAlert) {
+                                followUpGate.cancel()
+                                wake.reset()
+                            } else {
+                                val decision = followUpGate.decide(chibi.followUp, nowElapsed)
+                                if (decision != WakeFollowUpGate.Decision.Pending) {
+                                    wake.reset()
+                                    settleWakeWord(decision)
+                                }
+                            }
+                        }
+                        if (_state.value.wakeFollowUpActive != followUpGate.isPending) {
+                            _state.update { it.copy(wakeFollowUpActive = followUpGate.isPending) }
                         }
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "Audio capture loop restarting after error: ${e.message}")
-                    _state.update { it.copy(wakeListeningActive = false) }
+                    _state.update { it.copy(wakeListeningActive = false, wakeFollowUpActive = false) }
                     delay(1500L)
                 } finally {
                     try {
@@ -3162,7 +3255,7 @@ class AdminCommandReceiver : BroadcastReceiver() {
             }
             ACTION_SET_WAKEWORD -> {
                 // adb shell am broadcast -a jp.nuits.echomuse.ACTION_SET_WAKEWORD [--es engine chibi|heymuse]
-                //   [--ez follow true|false] [--es kana キナコ] [--es aliases キラコ,キナゴ]
+                //   [--ez follow true|false] [--es kana キナコ] [--es aliases キラコ,キナゴ] [--es sensitivity low|standard|high]
                 val error = setWakeWord(intent)
                 val status = EchoMuseRuntime.state.value.wakeWord
                 resultCode = if (error == null) 0 else 1
@@ -3170,7 +3263,7 @@ class AdminCommandReceiver : BroadcastReceiver() {
                     "ERROR: $error"
                 } else {
                     "OK: engine=${status.engine.code} phrase=${status.phrase} candidates=${status.target.allCandidates} " +
-                        "follow=${status.settings.followMuseName} chibiAvailable=${status.chibiAvailable}"
+                        "follow=${status.settings.followMuseName} sensitivity=${status.settings.kanaSensitivity.code} chibiAvailable=${status.chibiAvailable}"
                 }
             }
             ACTION_START_TIMER -> {
@@ -3247,6 +3340,9 @@ class AdminCommandReceiver : BroadcastReceiver() {
         }
         val aliases = intent.getStringExtra("aliases")?.let { WakeWordKana.parseAliases(it) }
         aliases?.firstOrNull { WakeWordKana.readingOf(it) == null }?.let { return "alias is not kana: $it" }
+        val sensitivity = intent.getStringExtra("sensitivity")?.let {
+            KanaSensitivity.fromCode(it) ?: return "sensitivity must be low, standard or high"
+        }
         // A reading is given to be used, unless said otherwise.
         val follow = if (intent.hasExtra("follow")) {
             intent.getBooleanExtra("follow", true)
@@ -3259,6 +3355,7 @@ class AdminCommandReceiver : BroadcastReceiver() {
                 followMuseName = follow ?: it.followMuseName,
                 customKana = kana ?: it.customKana,
                 customAliases = aliases ?: it.customAliases,
+                kanaSensitivity = sensitivity ?: it.kanaSensitivity,
             )
         }
         return null

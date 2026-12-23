@@ -43,9 +43,33 @@ class OneBreathTest {
     @Test
     fun roomEchoIsNoRequest() {
         observe(3_000.0, 1_000, 1_800)
-        observe(200.0, 1_800, 2_300)
+        var echo = 700.0
+        for (t in 1_800L until 2_300 step 40) {
+            gate.observe(maxOf(echo, 8.0), t)
+            echo *= 0.7 // 60 dB in 0.8 s
+        }
         gate.start(handoff(), 2_300)
         assertEquals(Decision.BARE_WAKE_WORD, gate.decide(2_300))
+    }
+
+    /** "きなこ!" called out, and the request said 34 dB softer. */
+    @Test
+    fun aSoftRequestAfterALoudCall() {
+        observe(8.0, 0, 1_000)
+        observe(3_000.0, 1_000, 1_600)
+        observe(8.0, 1_600, 2_100)
+        gate.start(handoff(), 2_100)
+        observe(60.0, 2_120, 2_200)
+        assertEquals(Decision.ONE_BREATH, gate.decide(2_200))
+    }
+
+    @Test
+    fun theNoiseOfAFanIsNoRequest() {
+        observe(60.0, -6_000, 1_000)
+        observe(800.0, 1_000, 1_600)
+        observe(70.0, 1_600, 2_160)
+        gate.start(handoff(), 2_160)
+        assertEquals(Decision.BARE_WAKE_WORD, gate.decide(2_160))
     }
 
     @Test
@@ -54,6 +78,33 @@ class OneBreathTest {
         gate.start(handoff(), 2_080)
         assertEquals(Decision.PENDING, gate.decide(2_080))
         assertEquals(Decision.BARE_WAKE_WORD, gate.decide(2_080 + OneBreathGate.MAX_WAIT_MS))
+    }
+
+    /** "きなこ" until 1.56 s, then a pause and a request whose soft consonant comes first. */
+    @Test
+    fun aRequestStartingAsTheWaitRunsOutIsNotCutOff() {
+        observe(2_000.0, 1_000, 1_600)
+        observe(8.0, 1_600, 2_080)
+        gate.start(handoff(), 2_040)
+        assertEquals(Decision.PENDING, gate.decide(2_040))
+        // 520 ms after the last loud frame, yet the level has just risen.
+        gate.observe(90.0, 2_080)
+        assertEquals(Decision.PENDING, gate.decide(2_080))
+        gate.observe(110.0, 2_120)
+        assertEquals(Decision.PENDING, gate.decide(2_120))
+        observe(900.0, 2_160, 2_240)
+        assertEquals(Decision.ONE_BREATH, gate.decide(2_200))
+    }
+
+    @Test
+    fun aClickDelaysTheAnswerOnlyBriefly() {
+        observe(800.0, 1_000, 1_600)
+        observe(8.0, 1_600, 2_080)
+        gate.start(handoff(), 2_040)
+        gate.observe(500.0, 2_120)
+        assertEquals(Decision.PENDING, gate.decide(2_120))
+        observe(8.0, 2_160, 2_720)
+        assertEquals(Decision.BARE_WAKE_WORD, gate.decide(2_680))
     }
 
     @Test

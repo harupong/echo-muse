@@ -52,6 +52,20 @@ class AlertEngineAndCommandsTest {
     }
 
     @Test
+    fun unnamedTimersAreToldApartAndCancelledOneByOne() {
+        val engine = AlertEngine(InMemoryAlertStore(), FakeClock(), sequentialIds())
+        engine.startTimer(300)
+        engine.startTimer(10)
+        engine.startTimer(600, "パスタ")
+        assertEquals(listOf("10秒タイマー", "5分タイマー", "パスタ"), engine.listTimers().map { it.entry.listLabel })
+
+        val five = engine.listTimers().single { it.entry.durationSec == 300 }.entry
+        assertEquals("アラーム", five.copy(alertKind = AlertKind.ALARM).listLabel)
+        assertEquals(listOf(five), engine.cancelTimer(id = five.id).cancelled)
+        assertEquals(listOf(10, 600), engine.listTimers().map { it.entry.durationSec })
+    }
+
+    @Test
     fun timerStartTickDismissAndIdempotency() {
         val clock = FakeClock()
         val store = InMemoryAlertStore()

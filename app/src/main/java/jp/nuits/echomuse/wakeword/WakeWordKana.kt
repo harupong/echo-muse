@@ -11,6 +11,8 @@ data class WakeWordSettings(
     val customAliases: List<String> = emptyList(),
     /** Last name received from the Muse server, so that an offline boot knows it too. */
     val lastSyncedMuseName: String = "",
+    /** Of the kana engine only; "Hey Muse" has its own. */
+    val kanaSensitivity: KanaSensitivity = KanaSensitivity.STANDARD,
 )
 
 /** What to listen for and what to call it on screen. */

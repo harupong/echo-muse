@@ -23,6 +23,7 @@ import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -69,6 +70,7 @@ import jp.nuits.echomuse.alert.AlertEngine
 import jp.nuits.echomuse.alert.AlertFormatters
 import jp.nuits.echomuse.alert.AlertKind
 import jp.nuits.echomuse.alert.SystemAlertClock
+import jp.nuits.echomuse.alert.TimerEntry
 import jp.nuits.echomuse.service.CallPhase
 import jp.nuits.echomuse.service.CommandPermissions
 import jp.nuits.echomuse.service.EchoMuseRuntime
@@ -78,7 +80,9 @@ import jp.nuits.echomuse.service.ErrorSeverity
 import jp.nuits.echomuse.service.MediaAccessService
 import jp.nuits.echomuse.service.ScreenStage
 import jp.nuits.echomuse.service.allowsStandbyMotion
+import jp.nuits.echomuse.wakeword.LocalTimerCommand
 import jp.nuits.echomuse.service.showsSuspendedNotice
+import jp.nuits.echomuse.wakeword.KanaSensitivity
 import jp.nuits.echomuse.wakeword.WakeWordEngineType
 import jp.nuits.echomuse.wakeword.WakeWordKana
 import jp.nuits.echomuse.wakeword.WakeWordStatus
@@ -304,6 +308,7 @@ class MainActivity : Activity() {
 
     private lateinit var rootFrame: FrameLayout
     private var commandBanner: TextView? = null
+    private var shownNoticeId = 0L
     private lateinit var perimeterView: PerimeterFrameView
     private lateinit var dimScrimView: View
 
@@ -313,6 +318,8 @@ class MainActivity : Activity() {
     private lateinit var callContainer: FrameLayout
     private lateinit var setupContainer: FrameLayout
     private lateinit var settingsOverlay: FrameLayout
+    private lateinit var timerOverlay: FrameLayout
+    private lateinit var timerListOverlay: FrameLayout
     private lateinit var alertOverlay: FrameLayout
 
     // Standby views
@@ -327,6 +334,18 @@ class MainActivity : Activity() {
     private lateinit var standbyTimerCountdown: TextView
     private lateinit var standbyNightBtn: TextView
     private lateinit var standbyAlarmBadge: TextView
+
+    // Timers outside the standby screen
+    private lateinit var suspendedTimerBtn: TextView
+    private lateinit var runningTimersBtn: TextView
+
+    // Running timers, see [renderTimerList]
+    private lateinit var timerListTitle: TextView
+    private lateinit var timerListScroll: ScrollView
+    private lateinit var timerListRows: LinearLayout
+    private lateinit var cancelAllTimersBtn: TextView
+    private val timerListCountdowns = LinkedHashMap<String, TextView>()
+    private var timerListChangedAtMs = 0L
 
     // Alert / Reminder overlay views
     private lateinit var alertBadgeView: TextView
@@ -394,6 +413,8 @@ class MainActivity : Activity() {
     private lateinit var wakeWordStatus: TextView
     private lateinit var wakeFollowBtn: TextView
     private lateinit var sensitivityRow: View
+    private lateinit var kanaSensitivityRow: View
+    private lateinit var kanaSensitivityButtons: Map<KanaSensitivity, TextView>
     private lateinit var modeButtons: List<TextView>
     private lateinit var sensitivityButtons: Map<WakeSensitivity, TextView>
 
@@ -406,6 +427,10 @@ class MainActivity : Activity() {
         private val DATE_FMT = DateTimeFormatter.ofPattern("M月d日　EEEE", Locale.JAPANESE)
         private val ALARM_NEXT_FMT = DateTimeFormatter.ofPattern("M/d(E) HH:mm", Locale.JAPANESE)
         private const val REQ_PERMISSIONS = 2001
+        private const val BANNER_MS = 5_000L
+
+        /** Longer than between the two taps of a double tap. */
+        private const val TIMER_LIST_SETTLE_MS = 500L
         private const val ALARM_HOLD_TO_STOP_MS = 1_000L
         private const val ALARM_RAMP_DURATION_MS = 8_000L
         private const val ALARM_RAMP_START_BRIGHTNESS = 0.05f
@@ -438,6 +463,8 @@ class MainActivity : Activity() {
                     standbyContainer.isShown &&
                         hasWindowFocus() &&
                         settingsOverlay.visibility != View.VISIBLE &&
+                        timerOverlay.visibility != View.VISIBLE &&
+                        timerListOverlay.visibility != View.VISIBLE &&
                         alertOverlay.visibility != View.VISIBLE,
                     st.nightDimEnabled,
                 )
@@ -502,7 +529,17 @@ class MainActivity : Activity() {
         commandBanner = null
     }
 
-    private fun showCommandResult(message: String) {
+    /** Shows a notice once, and not when it is left over from before this screen came up. */
+    private fun renderNotice(st: EchoMuseUiState) {
+        val notice = st.notice ?: return
+        if (notice.id == shownNoticeId) return
+        shownNoticeId = notice.id
+        if (SystemClock.elapsedRealtime() - notice.postedAtElapsedMs > BANNER_MS) return
+        // At the top, clear of the buttons of a call.
+        showCommandResult(notice.text, Gravity.TOP)
+    }
+
+    private fun showCommandResult(message: String, edge: Int = Gravity.BOTTOM) {
         hideCommandResult()
         // Nothing may distract from the buttons that stop the ringing.
         if (EchoMuseRuntime.state.value.alertSnapshot.hasRingingAlert) return
@@ -516,11 +553,12 @@ class MainActivity : Activity() {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         commandBanner = banner
-        val layout = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+        val layout = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, edge or Gravity.CENTER_HORIZONTAL)
+        layout.topMargin = 24
         layout.bottomMargin = 32
         // Above every screen, but below a reminder card.
         rootFrame.addView(banner, rootFrame.indexOfChild(alertOverlay), layout)
-        banner.postDelayed({ if (commandBanner === banner) hideCommandResult() }, 5_000L)
+        banner.postDelayed({ if (commandBanner === banner) hideCommandResult() }, BANNER_MS)
     }
 
     override fun onAttachedToWindow() {
@@ -577,6 +615,14 @@ class MainActivity : Activity() {
         }
         if (::settingsOverlay.isInitialized && settingsOverlay.visibility == View.VISIBLE) {
             settingsOverlay.visibility = View.GONE
+            return
+        }
+        if (::timerListOverlay.isInitialized && timerListOverlay.visibility == View.VISIBLE) {
+            timerListOverlay.visibility = View.GONE
+            return
+        }
+        if (::timerOverlay.isInitialized && timerOverlay.visibility == View.VISIBLE) {
+            timerOverlay.visibility = View.GONE
             return
         }
         val st = EchoMuseRuntime.state.value
@@ -663,6 +709,8 @@ class MainActivity : Activity() {
         setupContainer = buildSetupLayout()
         suspendedPanel = buildSuspendedLayout()
         settingsOverlay = buildSettingsOverlay()
+        timerOverlay = buildTimerOverlay()
+        timerListOverlay = buildTimerListOverlay()
         alertOverlay = buildAlertOverlay()
 
         perimeterView = PerimeterFrameView(this)
@@ -677,6 +725,8 @@ class MainActivity : Activity() {
         rootFrame.addView(setupContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(suspendedPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(settingsOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        rootFrame.addView(timerOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        rootFrame.addView(timerListOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(alertOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(perimeterView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(dimScrimView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -687,6 +737,7 @@ class MainActivity : Activity() {
 
     private val mint = 0xFF9AF4E3.toInt()
     private val ink = 0xFF072E36.toInt()
+    private val amber = 0xFFFFC24B.toInt()
 
     private fun label(value: String, size: Int, bold: Boolean = false) = TextView(this).apply {
         text = value
@@ -739,6 +790,14 @@ class MainActivity : Activity() {
             renderSettings(EchoMuseRuntime.state.value)
             settingsOverlay.visibility = View.VISIBLE
         }, 866, 24, 54, 54)
+        suspendedTimerBtn = label("タイマー", 20, true).apply {
+            background = roundedBg(0x12FFFFFF, 27f, 0x2BFFFFFF, 1)
+            icon(R.drawable.ic_timer, 26)
+            setPadding(18, 0, 18, 0)
+            maxLines = 1
+            setOnClickListener { timerOverlay.visibility = View.VISIBLE }
+        }
+        place(suspendedTimerBtn, 676, 24, 174, 54)
         place(label("Muse は休止中です", 46, true), 0, 91, 960, 66)
         place(label("スマートフォンか PC で公式サイトを開いてください", 30), 0, 170, 960, 54)
         place(label("muse.ai", 88, true).apply { setTextColor(mint) }, 0, 230, 960, 114)
@@ -763,12 +822,17 @@ class MainActivity : Activity() {
         val brand = LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
             addView(label("Echo Muse", 24, true).apply { icon(R.drawable.ic_wave, 34, mint) })
-            micState = label("", 17, true).apply { setPadding(12, 0, 0, 0) }
+            micState = label("", 17, true).apply { setPadding(8, 0, 0, 0) }
             addView(micState)
         }
-        panel.place(brand, 40, 28, 310, 54)
+        panel.place(brand, 40, 28, 260, 54)
         standbyNightBtn = roundButton(R.drawable.ic_moon, "夜間モード") { EchoMuseRuntime.toggleNightDim() }
-        panel.place(standbyNightBtn, 356, 28, 54, 54)
+        panel.place(standbyNightBtn, 364, 28, 54, 54)
+        val timerBtn = roundButton(R.drawable.ic_timer, "タイマーをセット") {
+            walk.stop()
+            timerOverlay.visibility = View.VISIBLE
+        }
+        panel.place(timerBtn, 304, 28, 54, 54)
         val gear = roundButton(R.drawable.ic_gear, "設定") {
             walk.stop()
             renderSettings(EchoMuseRuntime.state.value)
@@ -811,10 +875,10 @@ class MainActivity : Activity() {
             standbyTimerChip = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = roundedBg(0x33F59E0B, 24f, 0xBBF59E0B.toInt(), 2)
+                background = roundedBg(0xFF3A2600.toInt(), 24f, amber, 2)
                 setPadding(18, 0, 18, 0)
                 visibility = View.GONE
-                setOnClickListener { showCancelTimerDialog() }
+                setOnClickListener { showTimerList() }
                 standbyTimerLabel = label("", 21, true).apply {
                     gravity = Gravity.CENTER_VERTICAL or Gravity.START
                     setTextColor(0xFFFFE4A3.toInt())
@@ -869,7 +933,7 @@ class MainActivity : Activity() {
             setOnClickListener { standbyPrimaryCard.performClick() }
         }
         panel.place(talk, 40, 372, 438, 74)
-        walk = StandbyMotion(panel, lake, shade, portrait, clock, talk, listOf(gear, standbyNightBtn, brand))
+        walk = StandbyMotion(panel, lake, shade, portrait, clock, talk, listOf(gear, standbyNightBtn, timerBtn, brand))
     }
 
     private fun buildCallLayout() = FrameLayout(this).apply {
@@ -1024,6 +1088,164 @@ class MainActivity : Activity() {
         place(actions, 40, 380, 880, 60)
     }
 
+    /** Presets start at a tap. Large and solid, to be read and hit from across the kitchen. */
+    private fun buildTimerOverlay() = FrameLayout(this).apply {
+        val overlay = this
+        setBackgroundColor(0xFF0A0F1F.toInt())
+        visibility = View.GONE
+        isClickable = true
+        place(label("タイマー", 36, true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }, 28, 16, 200, 72)
+        place(label("", 1).apply {
+            background = solidButton(0xFF243356.toInt(), 0xFF7B93C9.toInt())
+            icon(R.drawable.ic_close, 40)
+            setPadding(30, 0, 30, 0)
+            contentDescription = "閉じる"
+            setOnClickListener { overlay.visibility = View.GONE }
+        }, 832, 16, 100, 72)
+        runningTimersBtn = label("", 28, true).apply {
+            setTextColor(0xFF1F1300.toInt())
+            background = solidButton(amber, Color.WHITE)
+            maxLines = 1
+            visibility = View.GONE
+            setOnClickListener { showTimerList() }
+        }
+        place(runningTimersBtn, 384, 16, 432, 72)
+
+        fun start(minutes: Int) {
+            overlay.visibility = View.GONE
+            EchoMuseRuntime.runLocalTimerCommand(LocalTimerCommand.Start(minutes * 60))
+        }
+        QuickTimer.PRESETS.forEachIndexed { i, minutes ->
+            place(label("${minutes}分", 58, true).apply {
+                setTextColor(0xFF04161B.toInt())
+                background = solidButton(mint, Color.WHITE, 3)
+                contentDescription = "${minutes}分のタイマーを開始"
+                setOnClickListener { start(minutes) }
+            }, 28 + i * 184, 104, 168, 152)
+        }
+
+        place(label("時間を指定", 28, true).apply {
+            setTextColor(0xFFF1F5F9.toInt())
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        }, 28, 268, 400, 44)
+        var custom = QuickTimer.INITIAL_CUSTOM
+        // Square corners and no fill of a button: it shows the value and is not to be tapped.
+        val value = label("${custom}分", 54, true).apply {
+            background = roundedBg(Color.BLACK, 8f, 0xFFF1F5F9.toInt(), 2)
+        }
+        place(value, 268, 320, 200, 136)
+        for ((x, by) in listOf(28 to -5, 148 to -1, 480 to 1, 600 to 5)) {
+            place(label(if (by < 0) "−${-by}" else "+$by", 46, true).apply {
+                background = solidButton(0xFF243356.toInt(), 0xFF7B93C9.toInt())
+                contentDescription = if (by < 0) "${-by}分減らす" else "${by}分増やす"
+                setOnClickListener {
+                    custom = QuickTimer.adjust(custom, by)
+                    value.text = "${custom}分"
+                }
+            }, x, 320, 108, 136)
+        }
+        place(label("開始", 50, true).apply {
+            setTextColor(0xFF1F1300.toInt())
+            background = solidButton(amber, Color.WHITE, 3)
+            contentDescription = "指定した時間のタイマーを開始"
+            setOnClickListener { start(custom) }
+        }, 724, 320, 208, 136)
+    }
+
+    /** Every running timer with a button of its own. Part of the screen, so that it follows the timers while open. */
+    private fun buildTimerListOverlay() = FrameLayout(this).apply {
+        val overlay = this
+        setBackgroundColor(0xFF0A0F1F.toInt())
+        visibility = View.GONE
+        isClickable = true
+        timerListTitle = label("", 36, true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
+        place(timerListTitle, 28, 12, 904, 68)
+        timerListRows = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        // Three rows fit. Wider than they are, which leaves the scroll bar beside the buttons.
+        timerListScroll = ScrollView(context).apply {
+            setPadding(0, 0, 20, 0)
+            scrollBarStyle = View.SCROLLBARS_OUTSIDE_OVERLAY
+            isScrollbarFadingEnabled = false
+            addView(timerListRows)
+        }
+        place(timerListScroll, 28, 88, 924, 282)
+        // Away from the rows' own buttons on the right.
+        cancelAllTimersBtn = label("すべてキャンセル", 32, true).apply {
+            setTextColor(0xFF1F1300.toInt())
+            background = solidButton(amber, Color.WHITE)
+            setOnClickListener {
+                if (timerListSettled()) EchoMuseRuntime.cancelTimerLocal(cancelAll = true)
+            }
+        }
+        place(cancelAllTimersBtn, 28, 384, 444, 80)
+        place(label("閉じる", 32, true).apply {
+            background = solidButton(0xFF243356.toInt(), 0xFF7B93C9.toInt())
+            setOnClickListener { overlay.visibility = View.GONE }
+        }, 488, 384, 444, 80)
+    }
+
+    private fun showTimerList() {
+        val timers = EchoMuseRuntime.state.value.alertSnapshot.timers
+        if (timers.isEmpty()) return
+        timerListOverlay.visibility = View.VISIBLE
+        timerListScroll.scrollTo(0, 0)
+        renderTimerList(timers)
+    }
+
+    /** False right after the rows moved: a second tap would cancel the timer that took the place of the first. */
+    private fun timerListSettled() = SystemClock.elapsedRealtime() - timerListChangedAtMs >= TIMER_LIST_SETTLE_MS
+
+    /** Closes the list with the last timer. The rows are replaced only when other timers run, not every second. */
+    private fun renderTimerList(timers: List<TimerEntry>) {
+        if (timers.isEmpty()) {
+            timerListOverlay.visibility = View.GONE
+            return
+        }
+        if (timerListCountdowns.keys.toList() != timers.map { it.id }) {
+            timerListChangedAtMs = SystemClock.elapsedRealtime()
+            timerListCountdowns.clear()
+            timerListRows.removeAllViews()
+            timers.forEachIndexed { i, timer ->
+                timerListRows.addView(
+                    timerRow(timer),
+                    LinearLayout.LayoutParams(MATCH_PARENT, 86).apply { if (i > 0) topMargin = 12 },
+                )
+            }
+            timerListTitle.text = if (timers.size == 1) "動いているタイマー" else "動いているタイマー（${timers.size}件）"
+            cancelAllTimersBtn.visibility = if (timers.size > 1) View.VISIBLE else View.GONE
+        }
+        val nowElapsed = SystemAlertClock.elapsedMs()
+        for (timer in timers) {
+            val text = "残り ${AlertFormatters.formatCountdown(timer.remainingMs(nowElapsed))}"
+            timerListCountdowns[timer.id]?.let { if (it.text.toString() != text) it.text = text }
+        }
+    }
+
+    private fun timerRow(timer: TimerEntry) = LinearLayout(this).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        background = roundedBg(0xFF18223F.toInt(), 20f, 0xFF7B93C9.toInt(), 2)
+        setPadding(24, 0, 10, 0)
+        addView(label(timer.listLabel, 32, true).apply {
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+        val countdown = label("", 34, true).apply {
+            setTextColor(amber)
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            maxLines = 1
+        }
+        timerListCountdowns[timer.id] = countdown
+        addView(countdown, LinearLayout.LayoutParams(WRAP_CONTENT, MATCH_PARENT).apply { marginStart = 16 })
+        addView(label("キャンセル", 30, true).apply {
+            background = solidButton(0xFFB4232C.toInt(), Color.WHITE)
+            contentDescription = "${timer.listLabel}をキャンセル"
+            setOnClickListener {
+                if (timerListSettled()) EchoMuseRuntime.cancelTimerLocal(id = timer.id)
+            }
+        }, LinearLayout.LayoutParams(204, 68).apply { marginStart = 20 })
+    }
+
     private fun buildSettingsOverlay() = FrameLayout(this).apply {
         val overlay = this
         setBackgroundColor(0xFF11172E.toInt())
@@ -1099,6 +1321,15 @@ class MainActivity : Activity() {
         sensitivityButtons = mapOf(WakeSensitivity.LOW to "低", WakeSensitivity.DEFAULT to "標準",
             WakeSensitivity.HIGH to "高").mapValues { (level, name) ->
             sensitivity.option(name) { EchoMuseRuntime.setWakeSensitivity(level) }
+        }
+        // The options of the two engines differ, so each has a row of its own and only one of them shows.
+        val kanaSensitivity = row("日本語ウェイクワードの感度")
+        kanaSensitivityRow = kanaSensitivity
+        kanaSensitivityButtons = mapOf(KanaSensitivity.LOW to "低", KanaSensitivity.STANDARD to "標準",
+            KanaSensitivity.HIGH to "高").mapValues { (level, name) ->
+            kanaSensitivity.option(name) {
+                EchoMuseRuntime.updateWakeWordSettings { it.copy(kanaSensitivity = level) }
+            }
         }
         val pairing = row("Bluetooth ペアリング")
         pairStatus = label("", 17).apply { setTextColor(0xFFB4C1DF.toInt()) }
@@ -1248,40 +1479,6 @@ class MainActivity : Activity() {
             }
         } catch (_: Exception) {
         }
-    }
-
-    private fun showCancelTimerDialog() {
-        val timers = EchoMuseRuntime.state.value.alertSnapshot.timers
-        if (timers.isEmpty()) return
-        val nowElapsed = SystemAlertClock.elapsedMs()
-        val next = timers.first()
-        val rem = AlertFormatters.formatCountdown(next.remainingMs(nowElapsed))
-        val msg = if (timers.size == 1) {
-            "「${next.displayLabel}」（残り $rem）をキャンセルしますか？"
-        } else {
-            val lines = timers.joinToString("\n") { t ->
-                val r = AlertFormatters.formatCountdown(t.remainingMs(nowElapsed))
-                "・${t.displayLabel}（残り $r）"
-            }
-            "稼働中のタイマー（${timers.size}件）:\n$lines"
-        }
-        val builder = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("タイマー")
-            .setMessage(msg)
-            .setNegativeButton("閉じる", null)
-        if (timers.size == 1) {
-            builder.setPositiveButton("キャンセルする") { _, _ ->
-                EchoMuseRuntime.cancelTimerLocal(id = next.id)
-            }
-        } else {
-            builder.setPositiveButton("すべてキャンセル") { _, _ ->
-                EchoMuseRuntime.cancelTimerLocal(cancelAll = true)
-            }
-            builder.setNeutralButton("先頭だけキャンセル") { _, _ ->
-                EchoMuseRuntime.cancelTimerLocal(id = next.id)
-            }
-        }
-        showManagedDialog(builder.create())
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -1592,6 +1789,8 @@ class MainActivity : Activity() {
             if (stage == ScreenStage.CALL) {
                 // Always dismiss settings overlay when a call starts so the Hang-up button is never covered.
                 settingsOverlay.visibility = View.GONE
+                timerOverlay.visibility = View.GONE
+                timerListOverlay.visibility = View.GONE
                 userScrolledUp = false
                 jumpLatestBtn.visibility = View.GONE
                 lastLiveVideoW = 0
@@ -1626,7 +1825,7 @@ class MainActivity : Activity() {
                 PerimeterFrameView.SignalMode.ALERT
             st.callPhase == CallPhase.CONNECTING || st.callPhase == CallPhase.WAKING_VM ->
                 PerimeterFrameView.SignalMode.CONNECTING
-            st.callPhase == CallPhase.LISTENING -> PerimeterFrameView.SignalMode.LISTENING
+            st.callPhase == CallPhase.LISTENING || st.wakeFollowUpActive -> PerimeterFrameView.SignalMode.LISTENING
             st.callPhase == CallPhase.THINKING -> PerimeterFrameView.SignalMode.THINKING
             st.callPhase == CallPhase.SPEAKING -> PerimeterFrameView.SignalMode.SPEAKING
             st.errorSeverity == ErrorSeverity.AUTH_REQUIRED -> PerimeterFrameView.SignalMode.ERROR
@@ -1654,6 +1853,7 @@ class MainActivity : Activity() {
         }
         renderAlertOverlay(primaryAlert, st)
         updateLiveAlertViews(st)
+        renderNotice(st)
         if (settingsOverlay.visibility == View.VISIBLE) renderSettings(st)
     }
 
@@ -1670,6 +1870,8 @@ class MainActivity : Activity() {
         if (alert.ringing) hideCommandResult()
         if (alertOverlay.visibility != View.VISIBLE) {
             settingsOverlay.visibility = View.GONE
+            timerOverlay.visibility = View.GONE
+            timerListOverlay.visibility = View.GONE
             alertOverlay.visibility = View.VISIBLE
         }
         displayedAlert = alert
@@ -1760,6 +1962,15 @@ class MainActivity : Activity() {
                 pinnedNoticeView.visibility = View.VISIBLE
             }
         }
+        if (::runningTimersBtn.isInitialized) {
+            val next = timers.firstOrNull()
+            val rem = next?.let { AlertFormatters.formatCountdown(it.remainingMs(nowElapsed)) }
+            val extra = if (timers.size > 1) " +${timers.size - 1}" else ""
+            suspendedTimerBtn.text = if (rem == null) "タイマー" else "$rem$extra"
+            runningTimersBtn.text = if (rem == null) "" else "残り $rem$extra　取り消す"
+            runningTimersBtn.visibility = if (rem == null) View.GONE else View.VISIBLE
+        }
+        if (::timerListOverlay.isInitialized && timerListOverlay.visibility == View.VISIBLE) renderTimerList(timers)
         if (::standbyAlarmBadge.isInitialized) {
             val next = st.alertSnapshot.nextAlarm
             if (next != null) {
@@ -1807,7 +2018,7 @@ class MainActivity : Activity() {
         }
         if (micState.tag != muted) {
             micState.tag = muted
-            micState.text = if (muted) "マイクOFF" else ""
+            micState.text = if (muted) "OFF" else ""
             micState.contentDescription = if (muted) "マイクOFF" else "マイクON"
             micState.setTextColor(0xFFFF949A.toInt())
             micState.icon(if (muted) R.drawable.ic_muted else R.drawable.ic_mic, 25,
@@ -2005,6 +2216,10 @@ class MainActivity : Activity() {
         wakeFollowBtn.visibility = if (follow) View.GONE else View.VISIBLE
         sensitivityRow.visibility = if (st.wakeWord.engine == WakeWordEngineType.HEY_MUSE) View.VISIBLE else View.GONE
         sensitivityButtons.forEach { (level, button) -> button.selectOption(level == st.wakeSensitivity) }
+        kanaSensitivityRow.visibility = if (st.wakeWord.engine == WakeWordEngineType.CHIBI_KANA) View.VISIBLE else View.GONE
+        kanaSensitivityButtons.forEach { (level, button) ->
+            button.selectOption(level == st.wakeWord.settings.kanaSensitivity)
+        }
         modeButtons.forEachIndexed { i, button -> button.selectOption((i == 1) == st.videoCallEnabled) }
         tokenStatus.text = if (st.hasSdkToken) "登録済み" else "未登録"
         pairStatus.text = st.bleName + " ・ " + if (st.isPaired) st.linkStatusText else "未接続"
@@ -2149,6 +2364,13 @@ class MainActivity : Activity() {
         setColor(fillColor)
         if (strokeWidthPx > 0) setStroke(strokeWidthPx, strokeColor)
     }
+
+    /** An opaque button that brightens under the finger. */
+    private fun solidButton(fillColor: Int, strokeColor: Int, strokeWidthPx: Int = 2) = RippleDrawable(
+        android.content.res.ColorStateList.valueOf(0x66FFFFFF),
+        roundedBg(fillColor, 24f, strokeColor, strokeWidthPx),
+        null,
+    )
 
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()

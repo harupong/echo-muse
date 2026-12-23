@@ -30,7 +30,7 @@ class WakeWordStorageTest {
 
     @Test
     fun settingsSurviveARestart() {
-        val saved = WakeWordSettings(WakeWordEngineType.HEY_MUSE, false, "きなこ", listOf("キナゴ", "ヒナコ"), "黄粉")
+        val saved = WakeWordSettings(WakeWordEngineType.HEY_MUSE, false, "きなこ", listOf("キナゴ", "ヒナコ"), "黄粉", KanaSensitivity.HIGH)
         WakeWordSettingsStore(dir).save(saved)
         assertEquals(saved, WakeWordSettingsStore(dir).load())
         assertEquals(listOf("wakeword_settings.json"), dir.list()!!.toList())
@@ -43,6 +43,8 @@ class WakeWordStorageTest {
         assertEquals(WakeWordSettings(), WakeWordSettingsStore(dir).load())
         file.writeText("""{"engine":"other","lastSyncedMuseName":"きなこ"}""")
         assertEquals(WakeWordSettings(lastSyncedMuseName = "きなこ"), WakeWordSettingsStore(dir).load())
+        file.writeText("""{"kanaSensitivity":"extreme","customKana":"もも"}""")
+        assertEquals(WakeWordSettings(customKana = "もも"), WakeWordSettingsStore(dir).load())
     }
 
     @Test

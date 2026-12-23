@@ -28,6 +28,7 @@ class WakeWordSettingsStore(private val dir: File) {
             customKana = obj.optString("customKana", ""),
             customAliases = (0 until (aliases?.length() ?: 0)).map { aliases!!.optString(it) }.filter { it.isNotBlank() },
             lastSyncedMuseName = obj.optString("lastSyncedMuseName", ""),
+            kanaSensitivity = KanaSensitivity.fromCode(obj.optString("kanaSensitivity")) ?: defaults.kanaSensitivity,
         )
     }
 
@@ -40,6 +41,7 @@ class WakeWordSettingsStore(private val dir: File) {
             .put("customKana", settings.customKana)
             .put("customAliases", JSONArray(settings.customAliases))
             .put("lastSyncedMuseName", settings.lastSyncedMuseName)
+            .put("kanaSensitivity", settings.kanaSensitivity.code)
         dir.mkdirs()
         val tmp = File(dir, ".${file.name}.${UUID.randomUUID()}.tmp")
         try {

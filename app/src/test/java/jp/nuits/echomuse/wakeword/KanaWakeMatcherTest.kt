@@ -57,9 +57,9 @@ class KanaWakeMatcherTest {
 
     @Test
     fun scoreAlone() {
-        assertEquals(Outcome.NONE, hear("キノコ", 0.64f).outcome)
+        assertEquals(Outcome.NONE, hear("キノコ", 0.59f).outcome)
         hear("")
-        val decision = hear("キャナコ", 0.65f)
+        val decision = hear("キャナコ", 0.60f)
         assertEquals(Outcome.SCORE_MATCH, decision.outcome)
         assertTrue(decision.triggered)
         assertFalse(decision.kanaAfterWake)
@@ -95,14 +95,69 @@ class KanaWakeMatcherTest {
     }
 
     @Test
+    fun requestAfterAMisreadWakeWord() {
+        for ((kana, expected) in listOf(
+            "キノコサンプン" to true, "キャナコ_ジュウ" to true, "キナゴサンプン" to true,
+            "キノコ" to false, "キノコオ_" to false, "キノコー？" to false,
+            // All of it may be the name.
+            "キナッコ" to false,
+        )) {
+            matcher.clearWindow()
+            now += 5_000
+            val decision = hear(kana, 0.666f)
+            assertEquals(kana, Outcome.SCORE_MATCH, decision.outcome)
+            assertEquals(kana, expected, decision.kanaAfterWake)
+        }
+    }
+
+    @Test
+    fun whatFollowsTheWord() {
+        assertEquals("_ジュウ", hear("ネエキナコ_ジュウ").tail)
+        now += 5_000
+        hear("キナ")
+        assertEquals("サンプ", hear("コサンプ").tail)
+        // Misread words end where they are most like the name.
+        for ((chunks, tail) in listOf(
+            listOf("キ", "ノコ") to "", listOf("コ") to "", listOf("キノコサンプン") to "サンプン", listOf("キ", "ノコサン") to "サン",
+        )) {
+            now += 5_000
+            matcher.clearWindow()
+            val decision = chunks.map { hear(it, if (it == chunks.last()) 0.7f else 0.1f) }.last()
+            assertEquals("$chunks", Outcome.SCORE_MATCH, decision.outcome)
+            assertEquals("$chunks", tail, decision.tail)
+        }
+    }
+
+    /** Where it is not clear whether the last kana belong to a misread name, they are counted. */
+    @Test
+    fun whatMayBelongToAMisreadWord() {
+        for ((kana, expected) in listOf(
+            "キナッコサンプン" to ("ッコサンプン" to 2), "キナゴサンプン" to ("ゴサンプン" to 1), "キナ_コサンプン" to ("_コサンプン" to 2),
+            // Another vowel is no misread コ, but the request.
+            "キナサンプン" to ("サンプン" to 0), "キナニジュップン" to ("ニジュップン" to 0),
+            "キノコサンプン" to ("サンプン" to 0), "サンプンゴ" to ("サンプンゴ" to 0),
+        )) {
+            matcher.clearWindow()
+            now += 5_000
+            val decision = hear(kana, 0.7f)
+            assertEquals(kana, Outcome.SCORE_MATCH, decision.outcome)
+            assertEquals(kana, expected, decision.tail to decision.unsureKana)
+        }
+    }
+
+    @Test
     fun anotherNameFromTheNextChunkOn() {
         assertEquals(Outcome.NONE, matcher.onChunk("モモ", 0f, listOf("キナコ"), now).outcome)
         assertEquals(Outcome.KANA_MATCH, matcher.onChunk("_モモ", 0f, listOf("モモ"), now).outcome)
     }
 
     /** What one utterance comes to; [chunks] are separated by "|", each with its score after ":" if it matters. */
-    private fun say(chunks: String, names: List<String> = candidates): Outcome {
-        val fresh = KanaWakeMatcher()
+    private fun say(
+        chunks: String,
+        names: List<String> = candidates,
+        sensitivity: KanaSensitivity = KanaSensitivity.LOW,
+    ): Outcome {
+        val fresh = KanaWakeMatcher(sensitivity.scoreThreshold)
         val outcomes = chunks.split('|').map { chunk ->
             val score = chunk.substringAfter(':', "0.01").toFloat()
             fresh.onChunk(chunk.substringBefore(':'), score, names, now).outcome
@@ -124,11 +179,12 @@ class KanaWakeMatcherTest {
     fun acceptedAfterACallout() {
         for (chunks in listOf(
             "ネエキナコ", "ネーキナコ", "ネキナコ", "ヘイキナコ", "オイキナコ", "アノキナコ", "アノオ|キナコ", "アノーキナコ",
-            "ネエネエ|キナコ", "ネエ|キナ|コ", "オハヨウ_ネエキナコ",
+            "ネエネエ|キナコ", "ネエ|キナ|コ", "オハヨウ_ネエキナコ", "オーイキナコ", "ヘーイキナコ", "チョットキナコ",
+            "ネエチョット|キナコ",
         )) {
             assertEquals(chunks, Outcome.KANA_MATCH, say(chunks))
         }
-        for (chunks in listOf("カネキナコ", "アオイキナコ", "オハヨウネエキナコ")) {
+        for (chunks in listOf("カネキナコ", "アオイキナコ", "オハヨウネエキナコ", "モウチョットキナコ", "チョットオオキナコエ", "アオーイキナコ")) {
             assertEquals("no callout: $chunks", Outcome.EMBEDDED, say("$chunks:0.9"))
         }
     }
@@ -143,7 +199,25 @@ class KanaWakeMatcherTest {
             // The score may stay high into the chunk after the word.
             "オオキナコ:0.9|:0.9", "オオキナコ:0.9|エ:0.9", "オオキナコ:0.9|_:0.9",
         )) {
-            assertEquals(chunks, Outcome.EMBEDDED, say(chunks))
+            for (sensitivity in KanaSensitivity.entries) {
+                assertEquals("$chunks $sensitivity", Outcome.EMBEDDED, say(chunks, sensitivity = sensitivity))
+            }
+        }
+    }
+
+    /** Calls of "きなこ" that were misread behind [SpeechGain], and what else was heard. */
+    @Test
+    fun sensitivityDecidesOnMisreadCalls() {
+        fun outcomes(chunks: String) = KanaSensitivity.entries.map { say(chunks, sensitivity = it) }
+        assertEquals(List(3) { Outcome.SCORE_MATCH }, outcomes("キノコ:0.67|ジュウビョウタ:0.12"))
+        assertEquals(listOf(Outcome.NONE, Outcome.SCORE_MATCH, Outcome.SCORE_MATCH), outcomes("キ|ノコ:0.522124"))
+        assertEquals(listOf(Outcome.NONE, Outcome.SCORE_MATCH, Outcome.SCORE_MATCH), outcomes("キナカ:0.47"))
+        assertEquals(listOf(Outcome.NONE, Outcome.NONE, Outcome.SCORE_MATCH), outcomes("キンナコ:0.40"))
+        // 機内コード and ひな子さん, brought to the level of a call.
+        assertEquals(listOf(Outcome.NONE, Outcome.NONE, Outcome.SCORE_MATCH), outcomes("キナイ:0.04|コードヲカ:0.43"))
+        assertEquals(listOf(Outcome.NONE, Outcome.NONE, Outcome.SCORE_MATCH), outcomes("ヒナ:0.05|コサンワ:0.40"))
+        for (chunks in listOf("キノコ:0.19", "オハヨウ:0.027", "サンポンタイム:0.027|ヲカケテ:0.000001")) {
+            assertEquals(chunks, List(3) { Outcome.NONE }, outcomes(chunks))
         }
     }
 
@@ -168,7 +242,9 @@ class KanaWakeMatcherTest {
     @Test
     fun otherNames() {
         for ((name, speech) in listOf("ミュー" to "アミュウズ", "ミュー" to "アミューズ", "モモ" to "スモモ", "ソラ" to "アオ|ソラ")) {
-            assertEquals("$name in $speech", Outcome.EMBEDDED, say("$speech:0.9", listOf(name)))
+            for (sensitivity in KanaSensitivity.entries) {
+                assertEquals("$name in $speech", Outcome.EMBEDDED, say("$speech:0.9", listOf(name), sensitivity))
+            }
         }
         for (name in listOf("ミュー", "モモ", "ソラ", "コタロウ")) {
             assertEquals(Outcome.KANA_MATCH, say(name, listOf(name)))

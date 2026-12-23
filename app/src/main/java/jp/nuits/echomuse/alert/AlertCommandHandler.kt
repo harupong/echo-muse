@@ -31,6 +31,24 @@ class AlertCommandHandler(
 
         fun handles(name: String): Boolean = name in NAMES
 
+        /** Texts the user wrote, which must not end up in the log. */
+        private val PRIVATE_KEYS = setOf("label", "title", "body")
+
+        /** The arguments or the result of a command for the log: private texts as lengths and lists as sizes. */
+        fun summarize(json: JSONObject): String = json.keys().asSequence().filter { it != "confirm_ja" }.joinToString(" ") { key ->
+            val value: Any = json.get(key)
+            val shown = when {
+                key in PRIVATE_KEYS -> "<${value.toString().length} chars>"
+                value is JSONArray -> "[${value.length()}]"
+                else -> value.toString().take(40)
+            }
+            "$key=$shown"
+        }
+
+        /** [CommandFailure.message] for the log. A label is quoted in it. */
+        fun summarize(failure: CommandFailure): String =
+            "${failure.code}: ${failure.message.orEmpty().replace(Regex("'.*'"), "'…'")}"
+
         private fun string(description: String) = Parameter(JsonType.STRING, description)
         private fun integer(description: String) = Parameter(JsonType.INTEGER, description)
         private fun boolean(description: String) = Parameter(JsonType.BOOLEAN, description)

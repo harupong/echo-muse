@@ -18,12 +18,79 @@ class WakeVadGateTest {
     }
 
     @Test
-    fun thresholdIsMinus55Dbfs() {
-        assertEquals(58.27, WakeVadGate.rmsOf(-55.0), 0.01)
-        feed(58, 5)
+    fun quietSpeechOpensAQuietRoom() {
+        feed(8, 200)
+        feed(20, 5) // -64.3 dBFS
         assertEquals(State.IDLE, gate.state)
-        feed(59, 1)
+        feed(33, 1) // -60 dBFS
         assertEquals(State.SPEECH, gate.state)
+        assertTrue(out.last().isSpeech)
+        assertFalse(out.first().isSpeech)
+    }
+
+    @Test
+    fun theThresholdFollowsSteadyNoiseUpAndDown() {
+        feed(8, 200)
+        feed(60, 200) // a fan at -55 dBFS
+        assertEquals(State.IDLE, gate.state)
+        out.clear()
+        feed(100, 50)
+        assertTrue("its own swell is not read", out.isEmpty())
+        feed(330, 1) // -40 dBFS
+        assertEquals(State.SPEECH, gate.state)
+        feed(8, 200)
+        assertEquals(State.IDLE, gate.state)
+        feed(33, 1)
+        assertEquals("the fan is off", State.SPEECH, gate.state)
+    }
+
+    @Test
+    fun longSpeechDoesNotShutItselfOut() {
+        feed(8, 200)
+        repeat(20) {
+            feed(330, 12)
+            feed(20, 3)
+        }
+        assertEquals(State.SPEECH, gate.state)
+        feed(165, 500)
+        assertEquals("nor does any noise shut out -46 dBFS", State.SPEECH, gate.state)
+    }
+
+    @Test
+    fun heldOpenItLetsSoftSpeechThrough() {
+        feed(500, 10)
+        gate.heldOpen = true
+        feed(14, 60)
+        assertEquals(70, out.size)
+        assertEquals(1, out.count { it.startsSegment })
+        gate.heldOpen = false
+        feed(14, 60)
+        assertEquals(70 + 22, out.size)
+    }
+
+    /** The wake word is only read some time after it, when the gate may have shut already. */
+    @Test
+    fun heldOpenItContinuesWhereItShut() {
+        feed(500, 10)
+        feed(8, 30)
+        assertEquals(State.IDLE, gate.state)
+        gate.heldOpen = true
+        feed(8, 1)
+        assertEquals((0L..40L).map { it * 40 }, out.map { it.capturedAtMs })
+        assertEquals("nothing was left out", 1, out.count { it.startsSegment })
+    }
+
+    @Test
+    fun heldOpenItStillHearsTheMute() {
+        feed(500, 5)
+        gate.heldOpen = true
+        feed(0, 5)
+        assertEquals(State.MUTED, gate.state)
+        out.clear()
+        feed(6514, 10)
+        assertTrue("the click", out.isEmpty())
+        gate.reset()
+        assertFalse(gate.heldOpen)
     }
 
     @Test

@@ -3,6 +3,7 @@ package jp.nuits.echomuse.service
 import java.io.Closeable
 import java.io.File
 import java.nio.file.Files
+import jp.nuits.echomuse.alert.AlertCommandHandler
 import jp.nuits.echomuse.alert.AlertEngine
 import jp.nuits.echomuse.alert.InMemoryAlertStore
 import jp.nuits.echomuse.alert.SystemAlertClock
@@ -77,6 +78,29 @@ class RuntimeAlertsTest {
     }
 
     private fun JSONObject.errorCode() = getJSONObject("error").getString("code")
+
+    /** Also during a call, where Muse may be slow to say it. */
+    @Test fun aTimerSetByMuseIsConfirmedOnScreen() {
+        send("owner", "timer.start", """{"seconds":180}""")
+        val notice = EchoMuseRuntime.state.value.notice
+        assertEquals("3分のタイマーを開始しました", notice?.text)
+        send("owner", "timer.list")
+        send("owner", "timer.start", """{"seconds":0}""")
+        send("other", "timer.start", """{"seconds":60}""")
+        assertEquals("nothing else is confirmed", notice, EchoMuseRuntime.state.value.notice)
+    }
+
+    @Test fun theLogHoldsNoTextsOfTheUser() {
+        val summary = AlertCommandHandler.summarize(
+            JSONObject("""{"label":"薬の","seconds":180,"timers":[{"label":"薬"}],"confirm_ja":"薬"}"""),
+        )
+        for (part in listOf("label=<2 chars>", "seconds=180", "timers=[1]")) assertTrue(summary, part in summary)
+        assertFalse(summary, "薬" in summary)
+        assertEquals(
+            "ambiguous: multiple timers match label '…'; specify id or all=true",
+            AlertCommandHandler.summarize(CommandFailure("ambiguous", "multiple timers match label '薬's'; specify id or all=true")),
+        )
+    }
 
     private fun play() = runBlocking { EchoMuseRuntime.runtimeSoundPlayer.play(byteArrayOf(1, 2), 1_000) }
 

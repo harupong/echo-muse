@@ -1,5 +1,7 @@
 package jp.nuits.echomuse.service
 
+import jp.nuits.echomuse.wakeword.WakeWordEngineType
+
 /** The notice on how to resume the VM replaces the clock. A call or the setup covers it, as an alert does. */
 internal val EchoMuseUiState.showsSuspendedNotice: Boolean
     get() = effectiveStage == ScreenStage.STANDBY && suspendedVmId != null
@@ -15,8 +17,12 @@ internal val EchoMuseUiState.allowsStandbyMotion: Boolean
 internal fun EchoMuseUiState.listensForWakeWord(callActive: Boolean, micMuted: Boolean, nowElapsedMs: Long): Boolean {
     if (callActive || micMuted || !wakeWordEnabled) return false
     return alertSnapshot.hasRingingAlert ||
-        (startsCallOnWakeWord && nowElapsedMs >= postHangupGuardUntilElapsedMs)
+        ((startsCallOnWakeWord || takesTimersAfterWakeWord) && nowElapsedMs >= postHangupGuardUntilElapsedMs)
 }
+
+/** Whether a timer asked for after the wake word is set on the device itself, which works while Muse sleeps. */
+internal val EchoMuseUiState.takesTimersAfterWakeWord: Boolean
+    get() = effectiveStage == ScreenStage.STANDBY && wakeWord.engine == WakeWordEngineType.CHIBI_KANA
 
 /** Whether the wake word opens a call, rather than only stopping what rang. */
 internal val EchoMuseUiState.startsCallOnWakeWord: Boolean

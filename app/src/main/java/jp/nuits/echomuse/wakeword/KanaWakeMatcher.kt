@@ -9,7 +9,8 @@ package jp.nuits.echomuse.wakeword
  * may follow in the same breath ("キナコジュウビョウタイマー").
  */
 class KanaWakeMatcher(
-    private val scoreThreshold: Float = SCORE_THRESHOLD,
+    /** See [KanaSensitivity]; may change between two chunks. */
+    var scoreThreshold: Float = KanaSensitivity.LOW.scoreThreshold,
     private val cooldownMs: Long = COOLDOWN_MS,
 ) {
     enum class Outcome {
@@ -28,6 +29,10 @@ class KanaWakeMatcher(
         /** The word began in the chunk before this one, as far as is known. */
         val startsInPreviousChunk: Boolean = false,
         val kanaAfterWake: Boolean = false,
+        /** What was read after the word; where a misread word ended is a guess. */
+        val tail: String = "",
+        /** So many characters at the start of [tail] may still belong to a misread word: "キナ" + "ゴ", or "ゴ" of 5分. */
+        val unsureKana: Int = 0,
     ) {
         val triggered: Boolean get() = outcome == Outcome.KANA_MATCH || outcome == Outcome.SCORE_MATCH
     }
@@ -67,11 +72,13 @@ class KanaWakeMatcher(
             // A match that ends in the previous chunk was already judged then.
             while (start >= from && start + candidate.length > split) {
                 if (opensUtterance(text, start)) {
+                    val tail = text.substring(start + candidate.length)
                     return Decision(
                         outcome = Outcome.KANA_MATCH,
                         matched = candidate,
                         startsInPreviousChunk = start < split,
-                        kanaAfterWake = text.substring(start + candidate.length).count { it !in "_ー？" } >= 2,
+                        kanaAfterWake = holdsSpeech(tail),
+                        tail = tail,
                     )
                 }
                 embedded = true
@@ -79,28 +86,49 @@ class KanaWakeMatcher(
             }
         }
         if (score != null && score >= scoreThreshold) {
-            if (!embedded && closestOpensUtterance(text, from, split, candidates.firstOrNull().orEmpty())) {
-                return Decision(Outcome.SCORE_MATCH, matched = "score", startsInPreviousChunk = true)
+            val word = candidates.firstOrNull().orEmpty()
+            val closest = if (embedded) null else closestIfOpening(text, from, split, word)
+            if (closest != null) {
+                return Decision(
+                    outcome = Outcome.SCORE_MATCH,
+                    matched = "score",
+                    startsInPreviousChunk = true,
+                    // What may still be the name's is no request: "キナッコ" is a bare call.
+                    kanaAfterWake = holdsSpeech(text.substring(closest.latestEnd)),
+                    tail = text.substring(closest.end),
+                    unsureKana = closest.latestEnd - closest.end,
+                )
             }
             embedded = true
         }
         return Decision(if (embedded) Outcome.EMBEDDED else Outcome.NONE)
     }
 
+    /** A single kana may be the word's own last vowel, drawn out. */
+    private fun holdsSpeech(tail: String) = tail.count { it !in "_ー？" } >= 2
+
+    /** A part of the text, by the edits that turn the word into it. */
+    private class Likeness(
+        val edits: Int,
+        val end: Int,
+        /** Where it may end as well: just as like the word, and on a kana that sounds like its last one. */
+        val latestEnd: Int = end,
+    )
+
     /**
-     * Whether the part of [text] most like [word] opens an utterance. The score does not say where the word
-     * was, but one this high leaves room for a misread kana or two only.
+     * The part of [text] most like [word], or null when it does not open an utterance. The score does
+     * not say where the word was, but one this high leaves room for a misread kana or two only.
      */
-    private fun closestOpensUtterance(text: String, from: Int, split: Int, word: String): Boolean {
-        val distances = (from..text.length).associateWith { distance(word, text, it, split) }
-        val least = distances.values.min()
-        return distances.any { (start, distance) -> distance == least && opensUtterance(text, start) }
+    private fun closestIfOpening(text: String, from: Int, split: Int, word: String): Likeness? {
+        val likenesses = (from..text.length).associateWith { likeness(word, text, it, split) }
+        val least = likenesses.values.minOf { it.edits }
+        return likenesses.entries.firstOrNull { (start, it) -> it.edits == least && opensUtterance(text, start) }?.value
     }
 
-    /** The fewest edits that turn [word] into a part of [text] from [start] to [minEnd] or any later end. */
-    private fun distance(word: String, text: String, start: Int, minEnd: Int): Int {
+    /** The part of [text] from [start] to [minEnd] or any later end that is most like [word]; the shortest of equals. */
+    private fun likeness(word: String, text: String, start: Int, minEnd: Int): Likeness {
         var row = IntArray(word.length + 1) { it }
-        var least = if (start >= minEnd) row.last() else Int.MAX_VALUE
+        var least = Likeness(if (start >= minEnd) row.last() else Int.MAX_VALUE, start)
         for (i in start until text.length) {
             val next = IntArray(word.length + 1)
             next[0] = row[0] + 1
@@ -109,10 +137,18 @@ class KanaWakeMatcher(
                 next[j] = minOf(replaced, row[j] + 1, next[j - 1] + 1)
             }
             row = next
-            if (i + 1 >= minEnd) least = minOf(least, row.last())
+            if (i + 1 < minEnd) continue
+            if (row.last() < least.edits) {
+                least = Likeness(row.last(), i + 1)
+            } else if (row.last() == least.edits && least.edits < word.length && soundsLike(text[i], word.last())) {
+                least = Likeness(least.edits, least.end, latestEnd = i + 1)
+            }
         }
         return least
     }
+
+    /** Whether two kana share their vowel, which the recognizer mistakes less often than the consonant. */
+    private fun soundsLike(a: Char, b: Char) = a == b || SAME_VOWEL.any { a in it && b in it }
 
     private fun opensUtterance(text: String, at: Int): Boolean =
         at == 0 || !isKana(text[at - 1]) ||
@@ -121,12 +157,17 @@ class KanaWakeMatcher(
     private fun isKana(c: Char) = c in 'ァ'..'ヶ' || c == 'ー'
 
     companion object {
-        /** Well above what near misses such as "キノコ" reach (0.15). */
-        const val SCORE_THRESHOLD = 0.65f
         const val COOLDOWN_MS = 2_500L
 
         /** What people say right before a name, as the recognizer writes it. */
-        private val CALLOUTS = listOf("ネ", "ネエ", "ネー", "ヘイ", "オイ", "アノ", "アノオ", "アノー")
+        private val CALLOUTS = listOf(
+            "ネ", "ネエ", "ネー", "ヘイ", "ヘーイ", "オイ", "オーイ", "アノ", "アノオ", "アノー", "チョット",
+        )
+
+        private val SAME_VOWEL = listOf(
+            "アカガサザタダナハバパマヤラワャ", "イキギシジチヂニヒビピミリ", "ウクグスズツヅヌフブプムユルュ",
+            "エケゲセゼテデネヘベペメレ", "オコゴソゾトドノホボポモヨロヲョ",
+        )
 
         /** Longer than any run of callouts. */
         private const val CONTEXT_KANA = 32
