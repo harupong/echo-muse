@@ -1,0 +1,5 @@
+# The version chibi-runtime pins. The NEON kernels use intrinsics that are unstable in it (RUSTC_BOOTSTRAP=1).
+[toolchain]
+channel = "1.95.0"
+targets = ["armv7-linux-androideabi"]
+profile = "minimal"

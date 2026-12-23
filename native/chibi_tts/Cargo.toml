@@ -1,0 +1,26 @@
+# scripts/build_chibi_tts.py checks chibi-runtime out at its pinned commit, applies chibi_wakeword's NEON patch and the one
+# beside this file, and builds this crate. Run it once before using cargo here by hand.
+[package]
+name = "chibi_tts_jni"
+description = "JNI bridge from echo-muse to chibi-yomi and chibi-tts: Japanese text to 24 kHz speech"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+name = "chibi_tts_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+chibi-core = { path = "../../downloads/chibi-tts/chibi-runtime/crates/core" }
+chibi-tts = { path = "../../downloads/chibi-tts/chibi-runtime/crates/tts" }
+chibi-yomi = { path = "../../downloads/chibi-tts/chibi-runtime/crates/yomi" }
+jni-sys = "=0.3.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[workspace]
