@@ -13,7 +13,9 @@ Muse Gadget プロトコル（BLE Community Pairing v5、`Noise_XX_25519_AESGCM_
 | `app/src/main/java/jp/nuits/echomuse/audio/` | Echo Muse 固有の 24kHz モノラル `AudioRecord` マイク入力（`AndroidMic24kCapture`）、24kHz PCM 合成チャイム（`EarconPlayer`：検知・接続完了・終了） |
 | `app/src/main/java/jp/nuits/echomuse/service/` | 常駐 ForegroundService（`EchoMuseService`）、音量・明るさ・メディア再生・表示カード・端末状態（`echomuse.health`）・`sound.play` のコマンド連携、`CommandPermissions`、`MediaControls`、ADB 制御用 `AdminCommandReceiver`（`android.permission.DUMP` 保護） |
 | `native/chibi_wakeword/` / `scripts/build_chibi_wakeword.py` | 任意の日本語名で呼び出すための `chibi-asr` ストリーミングかな認識器（Rust、NEON 最適化パッチ込み）を `armeabi-v7a` 向け `libchibi_wakeword.so` としてビルドする JNI ブリッジ |
+| `native/chibi_tts/` / `scripts/build_chibi_tts.py` | 音声通話の Muse の声を端末内で合成するための `chibi-yomi`（読み）と `chibi-tts`（音声）を、同じく `libchibi_tts.so` としてビルドする JNI ブリッジ |
 | `app/src/main/java/jp/nuits/echomuse/wakeword/` | ウェイクワード検出（日本語名の `ChibiWakeWordDetector` と、SDK の「Hey Muse」を包む `MuseWakeWord`）、読みの解決、設定の保存、無音時に推論を止める音量ゲート、小さな声の音量補正、通話へ引き継ぐ先読みバッファー |
+| `app/src/main/java/jp/nuits/echomuse/tts/` | 端末内の音声合成（文字起こしの整形と区切り、SDK の `VoicePcmSink` を包んで声を差し替える `TtsVoiceSink`、モデルの取得と検証、設定の保存） |
 | `app/src/main/java/jp/nuits/echomuse/alert/` | 端末内で動くタイマー・目覚ましアラーム・リマインダー表示（`timer.*` / `alarm.*` / `alert.*` コマンド、保存、`AlarmManager` 予約）。通信が切れていても鳴動し、画面から手動でペアリングを解除したときだけ消去する |
 | `app/src/main/java/jp/nuits/echomuse/ui/` | Echo Show 5 の 960×480 横長タッチ画面向け UI（四辺外周シグナルフレーム＋左右2カラム構成、焼き付き防止モーション、夜間減光モード） |
 | `scripts/set-sdk-token.ps1` | PC から ADB 経由で SDK トークン（`mgst_...`）の登録と BLE ペアリング受付開始を行う補助スクリプト |
@@ -21,7 +23,7 @@ Muse Gadget プロトコル（BLE Community Pairing v5、`Noise_XX_25519_AESGCM_
 
 ## ビルドとテスト
 
-`app/build.gradle.kts` で JitPack 上の `com.github.harupong.muse-gadget-android:media-rtc` および `wakeword`（`arm64-v8a` / `armeabi-v7a` 両 ABI 同梱）を参照しているため、Android NDK によるローカルネイティブビルドなしで単体テストと APK ビルドを実行できます。日本語ウェイクワードの `libchibi_wakeword.so` はビルド済みのものを Git に含めています。cronos 向けの `armeabi-v7a` しかないため、APK には `armeabi-v7a` のライブラリだけを入れます。
+`app/build.gradle.kts` で JitPack 上の `com.github.harupong.muse-gadget-android:media-rtc` および `wakeword`（`arm64-v8a` / `armeabi-v7a` 両 ABI 同梱）を参照しているため、Android NDK によるローカルネイティブビルドなしで単体テストと APK ビルドを実行できます。日本語ウェイクワードの `libchibi_wakeword.so` と音声合成の `libchibi_tts.so` はビルド済みのものを Git に含めています。cronos 向けの `armeabi-v7a` しかないため、APK には `armeabi-v7a` のライブラリだけを入れます。
 
 ```powershell
 .\gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
@@ -103,6 +105,19 @@ Muse 側で名前を変更した場合、自動追従が有効であれば Echo 
 adb shell am broadcast -a jp.nuits.echomuse.ACTION_SET_WAKEWORD -n jp.nuits.echomuse/.service.AdminCommandReceiver --es engine chibi --ez follow true
 adb shell am broadcast -a jp.nuits.echomuse.ACTION_SET_WAKEWORD -n jp.nuits.echomuse/.service.AdminCommandReceiver --es kana きなこ --es aliases キラコ,キナゴ
 adb shell am broadcast -a jp.nuits.echomuse.ACTION_SET_WAKEWORD -n jp.nuits.echomuse/.service.AdminCommandReceiver --es sensitivity high
+```
+
+### Muse の声を端末内の声に替える（試作）
+
+設定画面の「Muse の声を本体の声に替える（音声通話）」を入れると、次の音声通話から、Muse の元の音声の代わりに、届いた文字起こしを端末内の `chibi-tts` が読み上げます。既定はオフで、映像通話には効きません。
+
+モデル（計約 10 MB）は Git にも APK にも含めていません。設定画面の「ダウンロード」で取得すると、サイズと SHA-256 を確かめてからアプリの `files/musegadget/tts/` に置きます。話者の一覧はモデルファイルから読みます。`chibi-tts` の `add-voice` で作ったモデルを同じ場所に `custom-voice.gguf` として置くと、公式の音声モデルの代わりに使います。モデルがないときや合成に失敗したときは、Muse の元の声で話します。
+
+オンのときに通話以外で試し聞きする場合や、ADB から設定する場合は次のとおりです。
+
+```powershell
+adb shell am broadcast -a jp.nuits.echomuse.ACTION_SET_TTS -n jp.nuits.echomuse/.service.AdminCommandReceiver --ez enabled true --es voice mio
+adb shell am broadcast -a jp.nuits.echomuse.ACTION_SET_TTS -n jp.nuits.echomuse/.service.AdminCommandReceiver --es say こんにちは
 ```
 
 ## 電波法・運用上の注意

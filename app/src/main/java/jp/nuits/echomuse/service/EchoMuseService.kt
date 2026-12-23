@@ -72,6 +72,13 @@ import jp.nuits.echomuse.audio.AlertSoundPlayer
 import jp.nuits.echomuse.audio.AndroidMic24kCapture
 import jp.nuits.echomuse.audio.AudioCoordinator
 import jp.nuits.echomuse.audio.EarconPlayer
+import jp.nuits.echomuse.tts.ChibiSpeechSynthesizer
+import jp.nuits.echomuse.tts.LocalTtsSettings
+import jp.nuits.echomuse.tts.LocalTtsSettingsStore
+import jp.nuits.echomuse.tts.LocalTtsStatus
+import jp.nuits.echomuse.tts.TtsModelState
+import jp.nuits.echomuse.tts.TtsModelStore
+import jp.nuits.echomuse.tts.TtsVoiceSink
 import jp.nuits.echomuse.ui.MainActivity
 import jp.nuits.echomuse.wakeword.ChibiModelStore
 import jp.nuits.echomuse.wakeword.ChibiWakeWordDetector
@@ -171,6 +178,7 @@ data class EchoMuseUiState(
     val wakeWordEnabled: Boolean = true,
     val wakeSensitivity: WakeSensitivity = WakeSensitivity.DEFAULT,
     val wakeWord: WakeWordStatus = WakeWordStatus.resolve(WakeWordSettings(), chibiAvailable = true),
+    val localTts: LocalTtsStatus = LocalTtsStatus(),
     val wakeListeningActive: Boolean = false,
     /** The wake word was heard, and it is being decided what it leads to. */
     val wakeFollowUpActive: Boolean = false,
@@ -319,6 +327,10 @@ object EchoMuseRuntime {
     private var activeCallJob: Job? = null
     private var activeCallTrack: AndroidPcm24kTrack? = null
 
+    /** Speaks the active voice call in place of Muse's own audio, if the local voice is on. */
+    @Volatile
+    private var activeCallTts: TtsVoiceSink? = null
+
     private data class PendingEndCall(
         val ownerKey: String,
         val callId: String,
@@ -399,6 +411,11 @@ object EchoMuseRuntime {
     /** Whose name `lastSyncedMuseName` is; empty while it is as read from disk. Guarded by [wakeWordLock]. */
     private var museNameOwnerKey = ""
 
+    private val localTtsLock = Any()
+    private var localTtsStore: LocalTtsSettingsStore? = null
+    private var ttsModels: TtsModelStore? = null
+    private var ttsModelJob: Job? = null
+
     /** The request came in one breath with the wake word. */
     @Volatile
     private var oneBreathCall = false
@@ -465,6 +482,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 storeDir = dir
                 store = GadgetStateStore(dir)
                 loadWakeWordSettings(dir)
+                loadLocalTtsSettings(dir)
                 installAlerts(AlertEngine(store = FileAlertStore(dir), clock = SystemAlertClock), SystemAlertClock)
                 freshlyInitializedAlerts = true
             }
@@ -524,6 +542,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             _state.value = initialState
         }
         loadWakeWordSettings(testStoreDir)
+        loadLocalTtsSettings(testStoreDir)
     }
 
     private fun loadWakeWordSettings(dir: File?) {
@@ -718,6 +737,102 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 "targetKana=${status.target.targetKana} candidates=${status.target.allCandidates} " +
                 "follow=${status.settings.followMuseName} sensitivity=${status.settings.kanaSensitivity.code}",
         )
+    }
+
+    private fun loadLocalTtsSettings(dir: File?) {
+        synchronized(localTtsLock) {
+            localTtsStore = dir?.let { LocalTtsSettingsStore(it) }
+            ttsModels = dir?.let { TtsModelStore(File(it, "tts")) }
+            val settings = localTtsStore?.load() ?: LocalTtsSettings()
+            _state.update { it.copy(localTts = LocalTtsStatus(settings)) }
+        }
+        refreshTtsModels()
+    }
+
+    /** Applies from the next call on. */
+    fun updateLocalTtsSettings(change: (LocalTtsSettings) -> LocalTtsSettings) {
+        synchronized(localTtsLock) {
+            val before = _state.value.localTts.settings
+            val settings = change(before)
+            if (settings == before) return
+            try {
+                localTtsStore?.save(settings)
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not save the local voice's settings: ${e.message}")
+            }
+            _state.update { it.copy(localTts = it.localTts.copy(settings = settings)) }
+        }
+        refreshTtsModels()
+    }
+
+    /** Looks at the model files again, which may have been put there by hand. Nothing is read or loaded while the voice is off. */
+    fun refreshTtsModels() = runTtsModelJob { it.inspect() }
+
+    fun downloadTtsModels() = runTtsModelJob { models ->
+        try {
+            setTtsModelState(TtsModelState.Downloading(0))
+            var shown = 0
+            models.download { percent ->
+                if (percent != shown) {
+                    shown = percent
+                    setTtsModelState(TtsModelState.Downloading(percent))
+                }
+            }
+            models.inspect()
+        } catch (e: Exception) {
+            Log.w(TAG, "The voice models could not be downloaded: ${e.message}")
+            TtsModelState.Failed("音声モデルをダウンロードできませんでした", canDownload = true)
+        }
+    }
+
+    /** One at a time: a look at the files during a download would only see it half done. */
+    private fun runTtsModelJob(work: (TtsModelStore) -> TtsModelState) {
+        synchronized(localTtsLock) {
+            val models = ttsModels ?: return
+            if (!_state.value.localTts.settings.enabled) return setTtsModelState(TtsModelState.Unknown)
+            if (ttsModelJob?.isActive == true) return
+            ttsModelJob = scope.launch(Dispatchers.IO) {
+                val result = work(models)
+                synchronized(localTtsLock) {
+                    if (models === ttsModels) setTtsModelState(result)
+                }
+            }
+        }
+    }
+
+    private fun setTtsModelState(models: TtsModelState) {
+        _state.update { it.copy(localTts = it.localTts.copy(models = models)) }
+    }
+
+    /** The local voice on [track], or null if Muse's own is to be heard: when it is off or its models are not ready. */
+    private fun openLocalVoice(track: AndroidPcm24kTrack): TtsVoiceSink? {
+        val status = _state.value.localTts
+        val ready = status.models as? TtsModelState.Ready
+        if (!status.settings.enabled || ready == null) return null
+        return TtsVoiceSink(track, ChibiSpeechSynthesizer(ready.files, status.voice)).also { it.start() }
+    }
+
+    /** Says [text] as a call's reply would be said, without a call. False if the local voice is not ready or a call is on. */
+    fun tryLocalVoice(text: String): Boolean {
+        if (isCallActive) return false
+        val track = AndroidPcm24kTrack()
+        val voice = openLocalVoice(track)
+        if (voice == null) {
+            track.close()
+            return false
+        }
+        scope.launch {
+            try {
+                voice.onEvent(VoiceCallEvent.TranscriptDone("try", text))
+                withTimeoutOrNull(60_000L) {
+                    while (voice.queuedBytes > 0 && !isCallActive) delay(100L)
+                }
+            } finally {
+                voice.close()
+                track.close()
+            }
+        }
+        return true
     }
 
     fun toggleNightDim() {
@@ -1129,6 +1244,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 acquire(310_000L)
             }
             var track: AndroidPcm24kTrack? = null
+            var tts: TtsVoiceSink? = null
             var voiceLinkStop: CompletableDeferred<Unit>? = null
             val callStartMs = SystemClock.elapsedRealtime()
             try {
@@ -1299,6 +1415,12 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 }
 
                 val useVideoCall = _state.value.videoCallEnabled
+                // Its models are loaded while the call connects, and stay for as long as it lasts.
+                val localVoice = if (useVideoCall) null else openLocalVoice(createdTrack)
+                synchronized(callLock) {
+                    tts = localVoice
+                    if (isCallGenActive(callGen)) activeCallTts = localVoice
+                }
                 val silenceTimer = CallSilenceTimer(
                     replyMs = if (useVideoCall) CallSilenceTimer.VIDEO_REPLY_MS else CallSilenceTimer.REPLY_MS,
                 ) { seconds ->
@@ -1324,6 +1446,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         },
                         onEvent = { ev ->
                             if (!isCallGenActive(callGen)) return@RealtimeVoiceCall
+                            localVoice?.onEvent(ev)
                             when (ev) {
                                 is VoiceCallEvent.Ready -> {
                                     readyReceived = true
@@ -1461,7 +1584,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             if (!isCallGenActive(callGen)) return
                             currentVoiceCall = vcall
                         }
-                        val reason = vcall.run(pcmSource, track!!)
+                        val reason = vcall.run(pcmSource, localVoice ?: createdTrack)
                         Log.i(TAG, "Call finished: $reason")
                     }
                 }
@@ -1517,9 +1640,11 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         currentVoiceCall = null
                         currentVideoCall = null
                         activeCallTrack = null
+                        activeCallTts = null
                     }
                 }
                 voiceLinkStop?.complete(Unit)
+                tts?.close()
                 try {
                     track?.close()
                 } catch (_: Exception) {
@@ -1596,8 +1721,11 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         val voice = currentVoiceCall
         val video = currentVideoCall
         if (voice == null && video == null) return
+        // Before the SDK's flush, which alone does not tell the button from Muse going on to its next reply.
+        val tts = activeCallTts
         scope.launch {
             try {
+                tts?.bargeIn()
                 voice?.bargeIn()
                 video?.bargeIn()
             } catch (_: Exception) {
@@ -1657,6 +1785,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 currentVideoCall = null
                 trackToRelease = activeCallTrack
                 activeCallTrack = null
+                activeCallTts?.close()
+                activeCallTts = null
             }
         }
 
@@ -3204,6 +3334,7 @@ class AdminCommandReceiver : BroadcastReceiver() {
         const val ACTION_HANGUP = "jp.nuits.echomuse.ACTION_HANGUP"
         const val ACTION_TOGGLE_WAKEWORD = "jp.nuits.echomuse.ACTION_TOGGLE_WAKEWORD"
         const val ACTION_SET_WAKEWORD = "jp.nuits.echomuse.ACTION_SET_WAKEWORD"
+        const val ACTION_SET_TTS = "jp.nuits.echomuse.ACTION_SET_TTS"
         const val ACTION_START_TIMER = "jp.nuits.echomuse.ACTION_START_TIMER"
         const val ACTION_NOTIFY_ALERT = "jp.nuits.echomuse.ACTION_NOTIFY_ALERT"
         const val ACTION_DISMISS_ALERT = "jp.nuits.echomuse.ACTION_DISMISS_ALERT"
@@ -3265,6 +3396,21 @@ class AdminCommandReceiver : BroadcastReceiver() {
                     "OK: engine=${status.engine.code} phrase=${status.phrase} candidates=${status.target.allCandidates} " +
                         "follow=${status.settings.followMuseName} sensitivity=${status.settings.kanaSensitivity.code} chibiAvailable=${status.chibiAvailable}"
                 }
+            }
+            ACTION_SET_TTS -> {
+                // adb shell am broadcast -a jp.nuits.echomuse.ACTION_SET_TTS -n jp.nuits.echomuse/.service.AdminCommandReceiver [--ez enabled true|false] [--es voice mio] [--es say こんにちは]
+                EchoMuseRuntime.updateLocalTtsSettings {
+                    it.copy(
+                        enabled = intent.getBooleanExtra("enabled", it.enabled),
+                        voice = intent.getStringExtra("voice") ?: it.voice,
+                    )
+                }
+                val said = intent.getStringExtra("say")?.let { EchoMuseRuntime.tryLocalVoice(it) }
+                if (said == null) EchoMuseRuntime.refreshTtsModels()
+                val status = EchoMuseRuntime.state.value.localTts
+                resultCode = if (said == false) 1 else 0
+                resultData = (if (said == false) "ERROR: not ready, or in a call:" else "OK:") +
+                    " enabled=${status.settings.enabled} voice=${status.voice} voices=${status.voices} models=${status.describe()}"
             }
             ACTION_START_TIMER -> {
                 val seconds = intent.getIntExtra("seconds", 180)
