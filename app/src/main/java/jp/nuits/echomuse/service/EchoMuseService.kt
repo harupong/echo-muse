@@ -23,6 +23,7 @@ import android.provider.Settings
 import android.util.Log
 import android.view.Surface
 import kotlin.math.roundToInt
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -79,6 +80,7 @@ import jp.nuits.echomuse.tts.LocalTtsStatus
 import jp.nuits.echomuse.tts.TtsModelState
 import jp.nuits.echomuse.tts.TtsModelStore
 import jp.nuits.echomuse.tts.TtsVoiceSink
+import jp.nuits.echomuse.tts.VmTtsProbe
 import jp.nuits.echomuse.ui.MainActivity
 import jp.nuits.echomuse.wakeword.ChibiModelStore
 import jp.nuits.echomuse.wakeword.ChibiWakeWordDetector
@@ -830,6 +832,41 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             } finally {
                 voice.close()
                 track.close()
+            }
+        }
+        return true
+    }
+
+    /** Logs how long the Muse VM's own speech synthesis takes over the control connection. Debug builds only. */
+    fun probeVmTts(runs: Int): Boolean {
+        val session = activeControlLink.get()?.session
+        if (!BuildConfig.DEBUG || isCallActive || session == null || !session.isReadyAndOpen) return false
+        val probe = VmTtsProbe { method, path, contentType, body ->
+            val headers = mutableListOf(
+                NoiseHeader("x-request-id", UUID.randomUUID().toString()),
+                NoiseHeader("x-app-id", "musegadget"),
+            )
+            contentType?.let { headers += NoiseHeader("Content-Type", it) }
+            session.request(method, path, body, headers)
+        }
+        scope.launch {
+            try {
+                repeat(5) { Log.i(TAG, "VmTtsProbe rtt=${probe.roundTrip()}ms") }
+                repeat(runs) { run ->
+                    for ((name, text) in listOf("A" to "はい、わかりました。", "B" to "明日の東京は晴れで、最高気温は12度の予想です。")) {
+                        if (isCallActive) return@launch
+                        val t = probe.synthesize(text)
+                        Log.i(TAG, "VmTtsProbe run=${run + 1} text=$name upload=${t.uploadMs}ms total=${t.totalMs}ms polls=${t.polls} bytes=${t.bytes}")
+                        delay(500L)
+                    }
+                }
+                Log.i(TAG, "VmTtsProbe done")
+            } catch (e: TimeoutCancellationException) {
+                Log.w(TAG, "VmTtsProbe timed out")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "VmTtsProbe failed: ${e.message}")
             }
         }
         return true
@@ -3335,6 +3372,7 @@ class AdminCommandReceiver : BroadcastReceiver() {
         const val ACTION_TOGGLE_WAKEWORD = "jp.nuits.echomuse.ACTION_TOGGLE_WAKEWORD"
         const val ACTION_SET_WAKEWORD = "jp.nuits.echomuse.ACTION_SET_WAKEWORD"
         const val ACTION_SET_TTS = "jp.nuits.echomuse.ACTION_SET_TTS"
+        const val ACTION_PROBE_VM_TTS = "jp.nuits.echomuse.ACTION_PROBE_VM_TTS"
         const val ACTION_START_TIMER = "jp.nuits.echomuse.ACTION_START_TIMER"
         const val ACTION_NOTIFY_ALERT = "jp.nuits.echomuse.ACTION_NOTIFY_ALERT"
         const val ACTION_DISMISS_ALERT = "jp.nuits.echomuse.ACTION_DISMISS_ALERT"
@@ -3411,6 +3449,12 @@ class AdminCommandReceiver : BroadcastReceiver() {
                 resultCode = if (said == false) 1 else 0
                 resultData = (if (said == false) "ERROR: not ready, or in a call:" else "OK:") +
                     " enabled=${status.settings.enabled} voice=${status.voice} voices=${status.voices} models=${status.describe()}"
+            }
+            ACTION_PROBE_VM_TTS -> {
+                // adb shell am broadcast -a jp.nuits.echomuse.ACTION_PROBE_VM_TTS -n jp.nuits.echomuse/.service.AdminCommandReceiver [--ei runs 10]
+                val started = EchoMuseRuntime.probeVmTts(intent.getIntExtra("runs", 10).coerceIn(1, 50))
+                resultCode = if (started) 0 else 1
+                resultData = if (started) "OK: see logcat, VmTtsProbe" else "ERROR: not a debug build, not connected, or in a call"
             }
             ACTION_START_TIMER -> {
                 val seconds = intent.getIntExtra("seconds", 180)
