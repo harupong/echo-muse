@@ -68,6 +68,7 @@ adb shell getprop ro.twrp.version    # 3.7.0_9-0 であること。違う場合�
 - amonet 2 の TWRP では `lk` / `tee1` / `tee2` が `/dev/null` を指すためスキップされる。実体は `lk_real` / `tee1_real` / `tee2_real` として保存する。`kb` / `dkb` / `persist` も対象。
 - 端末側の sha256 とも照合する。**最後に `[OK] Backup complete` が出なければ先へ進まない。**
 - cronos には `vendor` パーティションと `vbmeta` パーティションがない（vendor は `/system/vendor` にある）。この2つは「見つからない」としてスキップされる。
+- 2026-12-22 取得済みのバックアップ（`backups/20261222-103131` 等）は Google Drive に退避済み: https://drive.google.com/drive/u/0/folders/1FhYt47b7BmVhyaS0_veFIbrAdAAJWODk
 
 ## 5. Wipe と LineageOS 18.1 の書き込み（TWRP）
 
