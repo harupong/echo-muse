@@ -5,6 +5,7 @@
 # Usage:
 #   ./05_stock_fireos.sh guard-test          no device needed
 #   ./05_stock_fireos.sh check-original ORIGINAL     no device needed
+#   ./05_stock_fireos.sh prefetch                    no device needed; about 3 GB
 #   ./05_stock_fireos.sh preflight BACKUP ORIGINAL   reads only; the Show is in TWRP
 #   ./05_stock_fireos.sh install BACKUP ORIGINAL     WRITES. runs all of the above first
 #   ./05_stock_fireos.sh verify              reads only; before joining Wi-Fi
@@ -16,6 +17,10 @@ set -euo pipefail
 
 FIREBREAK="firebreak==2.0.1"
 BUILD=0013759593604
+# Stock 8892 /system, as firebreak's cronos-partitions.csv and the original backup have it.
+SYSTEM_SHA=500ee017426a304342e09e56c91b75df341b3f03d5d7f0ae75a3c09865dfe831
+# firebreak's cache, its own rather than ~/.cache, so nothing older can be in it.
+CACHE="$REPO_ROOT/downloads/firebreak-cache"
 UPDATE_HOSTS=(amzdigitaldownloads.edgesuite.net d1s31zyz7dcc2d.cloudfront.net
     d1s31zyz7dcc2d.cloudfront.prod.ota-cloudfront.net prod.ota-cloudfront.net
     softwareupdates.amazon.com updates.amazon.com)
@@ -65,20 +70,26 @@ preflight() {
     ok "Mac の空き ${free}GB"
 }
 
+prefetch() {
+    mkdir -p "$CACHE"
+    info "Fire OS と amonet を取得、照合しています"
+    XDG_CACHE_HOME="$CACHE" uvx --from "$FIREBREAK" python "$GUARD_DIR/prefetch.py" "$SYSTEM_SHA" \
+        || die "取得したファイルを確認できません。$CACHE を調べてください。"
+}
+
 install() {
-    local cache
     guard_test
+    prefetch
     preflight "$1" "$2"
-    mkdir -p "$REPO_ROOT/downloads"
-    cache=$(mktemp -d "$REPO_ROOT/downloads/firebreak-cache.XXXXXX")
+    : >"$CACHE/denied.log"
     info "firebreak を開始します。消去の確認には yes と入力してください。"
-    info "拒否した fastboot の記録: $cache/denied.log"
-    if ! PATH="$GUARD_DIR:$PATH" XDG_CACHE_HOME="$cache" FASTBOOT_GUARD_LOG="$cache/denied.log" \
+    info "拒否した fastboot の記録: $CACHE/denied.log"
+    if ! PATH="$GUARD_DIR:$PATH" XDG_CACHE_HOME="$CACHE" FASTBOOT_GUARD_LOG="$CACHE/denied.log" \
         uvx "${FIREBREAK/==/@}" --no-update-check unlock fireos6; then
-        [ -s "$cache/denied.log" ] && warn "fastboot への書き込みを拒否しました。端末は fastboot にいます。"
+        [ -s "$CACHE/denied.log" ] && warn "fastboot への書き込みを拒否しました。端末は fastboot にいます。"
         die "firebreak が完了しませんでした。再起動も Wi-Fi 接続もせず、表示を控えて相談してください。"
     fi
-    [ ! -s "$cache/denied.log" ] || die "fastboot への書き込みが拒否されています。Wi-Fi に繋がず相談してください。"
+    [ ! -s "$CACHE/denied.log" ] || die "fastboot への書き込みが拒否されています。Wi-Fi に繋がず相談してください。"
     ok "firebreak 完了。Wi-Fi に繋ぐ前に ./05_stock_fireos.sh verify を実行してください。"
 }
 
@@ -105,8 +116,9 @@ folder() { [ -d "$1" ] || die "フォルダーがありません: '$1'"; (cd "$1
 
 case "${1:-}" in
     guard-test) guard_test ;;
+    prefetch) prefetch; ok "取得と照合が完了" ;;
     check-original) d=$(folder "${2:-}"); check_original "$d" ;;
     preflight | install) d=$(folder "${2:-}"); o=$(folder "${3:-}"); "$1" "$d" "$o" ;;
     verify) verify ;;
-    *) sed -n '2,13p' "$0"; exit 1 ;;
+    *) sed -n '2,14p' "$0"; exit 1 ;;
 esac

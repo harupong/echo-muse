@@ -26,7 +26,7 @@ LineageOS 18.1 + Echo Muse から、いったん Fire OS 6 に戻すための手
 - 純正の値は firebreak の [cronos-partitions.csv][4] による。`boot` の fingerprint は `Amazon/cronos/cronos:6.0/NS65751/8892N:user/amz-p,release-keys`。
 - `lk_real` と `tee2_real` の中身は純正 8892 と同じ。amonet が変えているのは preloader / `tee1` / `expdb` / `recovery`（と `swdl`）。
 - **`system.img` が Mac になくても困らない。** 同じ内容を Amazon の配布ファイルから作れる。
-- それでも、**書き込みの前に旧バックアップを全件そろえて照合する**（手順 0）。`userdata` と `cache` は作り直せない。Drive 側に実物があるかは未確認。
+- それでも、**書き込みの前に旧バックアップを全件そろえて照合する**（手順 0）。`userdata` と `cache` は作り直せない。2026-12-31 に3つとも Drive から取り直し、18件すべて `SHA256SUMS.txt` と一致した（上の表はその前の状態）。
 
 ## 戻し方の比較
 
@@ -89,14 +89,20 @@ amonet の `boot-recovery.sh` と `boot-fastboot.sh` は、preloader とシリ�
 | ファイル | サイズ（バイト） | 置き場所 |
 | --- | --- | --- |
 | `system.img` | 3,253,731,328 | `backups/20261222-103131/` |
-| `userdata.img` | 4,139,564,032 | `backups/20261222-103131/` |
+| `userdata.img` | 4,139,564,544 | `backups/20261222-103131/` |
 | `cache.img`（Drive では `extra` の中） | 268,434,432 | `backups/20261222-103131/extra/` |
 
 ```sh
 ./05_stock_fireos.sh check-original $OLD      # 「旧バックアップは全件一致」と出ること
 ```
 
-- 空き容量: 旧バックアップの3つに 7.7GB、手順 1 に 7.5GB、手順 2 に 7GB ほど（Fire OS 1.4GB と展開分）。始める前に 25GB あればよい。
+**Fire OS を先に取得する。** 端末は要らない。約 3GB。Amazon の配布ファイルを SHA-256 で照合し、展開した system が旧バックアップの `system.img` と同じ内容であることまで確かめる。`install` もこれを使い、書く前に照合し直す。
+
+```sh
+./05_stock_fireos.sh prefetch
+```
+
+- 空き容量: 旧バックアップの3つに 7.7GB、手順 1 に 7.5GB、手順 2 に 3GB。始める前に 20GB あればよい。
 - データ通信対応の USB ケーブル。端末は電源プラグも挿したままにする。
 - Alexa アプリにログインできること。Wi-Fi のパスワード。
 - **ほかの Android 端末を adb から外す。** 同じ Mac に Fire TV などが繋がっていると、スクリプトは止まる。
@@ -124,7 +130,7 @@ adb devices -l                                # recovery と出るまで待つ
 - 今の APK は未コミットの変更を含むビルドなので、リポジトリからは再現できない。必ず残す。
 - `userdata.img` には Muse のトークンと Wi-Fi のパスワードが平文で入る。**公開の場所に置かない。**
 
-### 2. Fire OS 8892 を入れる（約10分 + ダウンロード。ここから端末を書き換える）
+### 2. Fire OS 8892 を入れる（約10分。ここから端末を書き換える）
 
 TWRP のまま実行する。`NEW` は手順 1 でできたフォルダー。
 
@@ -135,10 +141,10 @@ NEW=../../backups/<手順1の日時>
 ```
 
 - `preflight` は、新旧バックアップの照合、USB の端末が recovery の1台だけで fastboot が0台、機種、TWRP の版、lk の版、USB 設定の `mtp`、パーティション一覧とサイズ、未マウント、空き容量を確かめる。TWRP が `/data` などをマウントしていれば外す。
-- `install` は上の確認と `guard-test` をやり直してから、新しい空のキャッシュで firebreak 2.0.1 を動かす。データを消す確認が出たら `yes`。
+- `install` は上の確認と `guard-test` と `prefetch` の照合をやり直してから、専用のキャッシュ（`downloads/firebreak-cache`）で firebreak 2.0.1 を動かす。データを消す確認が出たら `yes`。
 - 実行中は USB と電源を抜かない。
 - エラーで止まったら、**再起動も Wi-Fi 接続もしない。** ボタン操作の案内が出ても従わず中断する。
-- 初回起動には数分かかる。終わったら `downloads/firebreak-cache.*` は消してよい。
+- 初回起動には数分かかる。終わったら `downloads/firebreak-cache` は消してよい。
 
 この方法は cronos の実機で測定済みだが、**LineageOS が入った状態から始めた記録は見つからなかった。** コード上は「ビルド番号のない system」として純正の system を丸ごと書く。
 
@@ -199,7 +205,7 @@ README_CHECKLIST.md の手順 5〜9 を行う。アプリは手順 1 で保存�
 | 旧バックアップ 7.7GB のダウンロードと照合 | 回線しだい | あり |
 | USB と電源の接続、ほかの端末の切断 | 5分 | あり |
 | 今の状態のバックアップ | 約25分（12/22 の実績 約23分） | なし |
-| Fire OS の書き込みと初回起動 | 約10分 + 1.4GB の取得 | 確認に `yes` |
+| Fire OS の書き込みと初回起動 | 約10分（取得済みの場合） | 確認に `yes` |
 | Alexa の初期設定と動作確認 | 10〜15分 | あり |
 
 ダウンロードを除いて約1時間、本人の操作は20分ほど。通常はボタン操作も分解も不要。TWRP に入れないときだけ、電源を抜き、音量− + 音量＋ + プライバシーボタンを押しながら挿して fastboot にする。
