@@ -15,11 +15,24 @@ class SpeechGainTest {
     private var samples = 0
 
     /** A tone of 250 Hz, ten periods to a frame. */
-    private fun tone(dbfs: Double, speech: Boolean = true, starts: Boolean = false, noiseDbfs: Double = -72.0): WakeVadGate.Frame {
+    private fun tone(
+        dbfs: Double,
+        speech: Boolean = true,
+        starts: Boolean = false,
+        noiseDbfs: Double = -72.0,
+        duringAlertBurst: Boolean = false,
+    ): WakeVadGate.Frame {
         val peak = WakeVadGate.rmsOf(dbfs) * sqrt(2.0)
         val pcm = ShortArray(960) { (peak * sin(2 * PI * (samples + it) / 96)).toInt().toShort() }
         samples += 960
-        return WakeVadGate.Frame(pcm, 0L, starts, speech, WakeVadGate.rmsOf(noiseDbfs))
+        return WakeVadGate.Frame(
+            pcm,
+            0L,
+            starts,
+            speech,
+            WakeVadGate.rmsOf(noiseDbfs),
+            duringAlertBurst = duringAlertBurst,
+        )
     }
 
     private fun dbfs(frame: WakeVadGate.Frame) =
@@ -104,5 +117,17 @@ class SpeechGainTest {
         segment(List(10) { -50.0 })
         val pause = List(10) { gain.apply(tone(-72.0, speech = false)).single() }
         assertEquals(-72.0 + 24, dbfs(pause.last()), 1.0)
+    }
+
+    @Test
+    fun distantSpeechRightAfterLoudAlertBurstGetsFullGainImmediately() {
+        val out = ArrayList<WakeVadGate.Frame>()
+        // Loud alert burst (-25 dBFS) opens the segment and plays for 15 frames.
+        repeat(15) {
+            out += gain.apply(tone(-25.0, speech = true, starts = it == 0, noiseDbfs = -63.0, duringAlertBurst = true))
+        }
+        // Burst ends; distant voice (-50 dBFS) speaks immediately in the silence gap.
+        val firstVoice = gain.apply(tone(-50.0, speech = true, noiseDbfs = -63.0, duringAlertBurst = false)).single()
+        assertEquals("first voice frame after burst reaches target level immediately", -26.0, dbfs(firstVoice), 1.5)
     }
 }

@@ -2181,8 +2181,11 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         return count
     }
 
-    fun dismissRingingAlerts(): Boolean {
+    fun dismissRingingAlerts(expectedRingGeneration: Int? = null): Boolean {
         val (stopped, effects) = synchronized(alertSyncLock) {
+            if (expectedRingGeneration != null && alertSoundPlayer.currentRingGeneration() != expectedRingGeneration) {
+                return false
+            }
             val engine = alertEngine ?: return false
             val removed = engine.dismiss(occurrenceId = null, ringingOnly = true)
             if (removed.isNotEmpty()) {
@@ -3113,6 +3116,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         }
                         val chibi = wake as? ChibiWakeWordDetector
                         chibi?.update(wakeWord.target, wakeWord.settings.kanaSensitivity)
+                        chibi?.setAlertRingingGeneration(
+                            alertSoundPlayer.currentRingGeneration(),
+                            alertSoundPlayer.isBurstAudible(),
+                        )
 
                         if (detectorResetRequested.compareAndSet(true, false)) {
                             wake.reset()
@@ -3123,8 +3130,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         val shouldDetect = curState.listensForWakeWord(callActive, hwMuted, nowElapsed)
 
                         var woke = false
+                        var alertStopGen = 0
                         if (shouldDetect) {
                             woke = wake.feed24k(frameShorts, 0, readTotal)
+                            alertStopGen = chibi?.takeAlertStopGeneration() ?: 0
                         }
                         if (hwMuted) wake.onMicMuted()
 
@@ -3151,7 +3160,13 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             }
                         }
 
-                        if (woke && !isCallActive) {
+                        if (alertStopGen > 0 && !woke && !isCallActive) {
+                            val stoppedRinging = dismissRingingAlerts(expectedRingGeneration = alertStopGen)
+                            if (stoppedRinging) {
+                                wake.reset()
+                                EarconPlayer.playEndChime()
+                            }
+                        } else if (woke && !isCallActive) {
                             val handoff = wake.takeHandoff()
                             val stoppedRinging = dismissRingingAlerts()
                             // The audio since the wake word is full of the alarm or the sound that was playing.

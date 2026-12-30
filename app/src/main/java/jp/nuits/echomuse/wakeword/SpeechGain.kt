@@ -15,6 +15,14 @@ class SpeechGain {
     private var speechRms = 0.0
     private var quietFrames = 0
     private var gain = 0.0
+    private var wasDuringAlertBurst = false
+
+    var lastInputRms: Double = 0.0
+        private set
+    var lastNoiseRms: Double = 0.0
+        private set
+    var lastGain: Double = 1.0
+        private set
 
     /** The start of a segment until its speech is known well enough; null after that. */
     private var opening: ArrayList<WakeVadGate.Frame>? = null
@@ -34,7 +42,9 @@ class SpeechGain {
         val held = opening ?: return listOf(amplified(frame))
         held.add(frame)
         if (openingSpeechFrames > 0 || frame.isSpeech) openingSpeechFrames += 1
-        openingRms = maxOf(openingRms, WakeVadGate.rms(frame.pcm, 0, frame.pcm.size))
+        if (!frame.duringAlertBurst) {
+            openingRms = maxOf(openingRms, WakeVadGate.rms(frame.pcm, 0, frame.pcm.size))
+        }
         if (openingSpeechFrames < OPENING_FRAMES && held.size < MAX_OPENING_FRAMES) return emptyList()
         opening = null
         speechRms = openingRms
@@ -43,7 +53,21 @@ class SpeechGain {
 
     private fun amplified(frame: WakeVadGate.Frame): WakeVadGate.Frame {
         val pcm = frame.pcm
-        follow(WakeVadGate.rms(pcm, 0, pcm.size), frame.noiseRms)
+        val inputRms = WakeVadGate.rms(pcm, 0, pcm.size)
+        if (frame.duringAlertBurst) {
+            wasDuringAlertBurst = true
+            lastInputRms = inputRms
+            lastNoiseRms = frame.noiseRms
+            lastGain = 1.0
+            return frame
+        }
+        if (wasDuringAlertBurst) {
+            wasDuringAlertBurst = false
+            speechRms = 0.0
+            quietFrames = 0
+            gain = 0.0
+        }
+        follow(inputRms, frame.noiseRms)
 
         val wanted = when (speechRms) {
             0.0 -> NOISE_RMS / frame.noiseRms
@@ -53,11 +77,22 @@ class SpeechGain {
         val from = if (gain == 0.0) wanted else gain
         val to = minOf(wanted, from * MAX_RISE)
         gain = to
+        lastInputRms = inputRms
+        lastNoiseRms = frame.noiseRms
+        lastGain = to
         if (from == 1.0 && to == 1.0) return frame
         val louder = ShortArray(pcm.size) { i ->
             limit(pcm[i] * (from + (to - from) * minOf(1.0, (i + 1.0) / RAMP_SAMPLES)))
         }
-        return WakeVadGate.Frame(louder, frame.capturedAtMs, frame.startsSegment, frame.isSpeech, frame.noiseRms)
+        return WakeVadGate.Frame(
+            louder,
+            frame.capturedAtMs,
+            frame.startsSegment,
+            frame.isSpeech,
+            frame.noiseRms,
+            frame.ringingGeneration,
+            frame.duringAlertBurst,
+        )
     }
 
     /** Forgets who spoke; the next one may stand elsewhere. */
@@ -65,6 +100,7 @@ class SpeechGain {
         speechRms = 0.0
         quietFrames = 0
         gain = 0.0
+        wasDuringAlertBurst = false
         opening = null
         openingSpeechFrames = 0
         openingRms = 0.0

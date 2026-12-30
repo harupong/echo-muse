@@ -28,6 +28,8 @@ class WakeVadGate(
         val startsSegment: Boolean = false,
         val isSpeech: Boolean = false,
         val noiseRms: Double = rmsOf(-70.0),
+        val ringingGeneration: Int = 0,
+        val duringAlertBurst: Boolean = false,
     )
 
     private val noise = NoiseFloor()
@@ -47,7 +49,15 @@ class WakeVadGate(
     var state = State.IDLE
         private set
 
-    fun process(pcm: ShortArray, offset: Int, count: Int, nowMs: Long, emit: (Frame) -> Unit) {
+    fun process(
+        pcm: ShortArray,
+        offset: Int,
+        count: Int,
+        nowMs: Long,
+        emit: (Frame) -> Unit,
+        ringingGeneration: Int = 0,
+        duringAlertBurst: Boolean = false,
+    ) {
         if (count <= 0) return
         val rms = rms(pcm, offset, count)
         if (rms == 0.0) {
@@ -68,11 +78,20 @@ class WakeVadGate(
         }
 
         val copy = pcm.copyOfRange(offset, offset + count)
-        noise.observe(rms)
+        if (!duringAlertBurst) noise.observe(rms)
         val loud = rms >= noise.speechThreshold
         val speech = loud || heldOpen
         if (state == State.IDLE) {
-            preSpeech.addLast(Frame(copy, nowMs, isSpeech = loud, noiseRms = noise.rms))
+            preSpeech.addLast(
+                Frame(
+                    copy,
+                    nowMs,
+                    isSpeech = loud,
+                    noiseRms = noise.rms,
+                    ringingGeneration = ringingGeneration,
+                    duringAlertBurst = duringAlertBurst,
+                ),
+            )
             preSpeechHeld += count
             if (!speech) {
                 while (preSpeechHeld - preSpeech.first.pcm.size >= preSpeechSamples) {
@@ -86,14 +105,33 @@ class WakeVadGate(
             // A gate that is held open continues what it let through before, if it can.
             var first = leftOut || !heldOpen
             for (held in preSpeech) {
-                emit(Frame(held.pcm, held.capturedAtMs, first, held.isSpeech, held.noiseRms))
+                emit(
+                    Frame(
+                        held.pcm,
+                        held.capturedAtMs,
+                        first,
+                        held.isSpeech,
+                        held.noiseRms,
+                        held.ringingGeneration,
+                        held.duringAlertBurst,
+                    ),
+                )
                 first = false
             }
             clearPreSpeech()
             return
         }
 
-        emit(Frame(copy, nowMs, isSpeech = loud, noiseRms = noise.rms))
+        emit(
+            Frame(
+                copy,
+                nowMs,
+                isSpeech = loud,
+                noiseRms = noise.rms,
+                ringingGeneration = ringingGeneration,
+                duringAlertBurst = duringAlertBurst,
+            ),
+        )
         if (speech) {
             remaining = hangoverSamples
         } else {

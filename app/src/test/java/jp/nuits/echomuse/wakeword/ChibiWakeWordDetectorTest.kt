@@ -311,4 +311,53 @@ class ChibiWakeWordDetectorTest {
         assertFalse(detector.isAvailable())
         detector.close()
     }
+
+    @Test
+    fun directStopWordReportsAlertStopGenerationWithoutWaking() {
+        detector.update(WakeWordKana.resolve(WakeWordSettings(lastSyncedMuseName = "アレクサ")), KanaSensitivity.STANDARD)
+        detector.setAlertRingingGeneration(7)
+        recognizer.chunks.add("ストップ\t0.000016")
+        feed(500, 16)
+        settle(16)
+        assertFalse("direct stop must not wake/start call", feed(8, 1))
+        assertEquals(7, detector.takeAlertStopGeneration())
+        assertEquals(0, detector.takeAlertStopGeneration())
+        assertNull(detector.takeHandoff())
+    }
+
+    @Test
+    fun ringingRelaxedMatchStopsOnlyWhileRinging() {
+        detector.update(WakeWordKana.resolve(WakeWordSettings(lastSyncedMuseName = "アレクサ")), KanaSensitivity.STANDARD)
+
+        // Idle (ringingGeneration == 0): "アレサン" 0.341 neither wakes nor stops.
+        detector.setAlertRingingGeneration(0)
+        recognizer.chunks.add("アレサン\t0.341453")
+        feed(500, 16)
+        settle(16)
+        assertFalse(feed(8, 1))
+        assertEquals(0, detector.takeAlertStopGeneration())
+
+        // Ringing (ringingGeneration == 3): "ラックサン" 0.244 stops the alert without waking.
+        detector.setAlertRingingGeneration(3)
+        recognizer.chunks.add("ラックサン\t0.244361")
+        feed(500, 16)
+        settle(32)
+        assertFalse(feed(8, 1))
+        assertEquals(3, detector.takeAlertStopGeneration())
+    }
+
+    @Test
+    fun garbageKanaDuringBurstDoesNotEmbedSpeechAfterBurst() {
+        detector.update(WakeWordKana.resolve(WakeWordSettings(lastSyncedMuseName = "アレクサ")), KanaSensitivity.STANDARD)
+        detector.setAlertRingingGeneration(4, burstAudible = true)
+        recognizer.chunks.addAll(listOf("ゴミカナ\t0.0", "ストップ\t0.0"))
+        feed(500, 16)
+        settle(16)
+        // Burst ends -> window clears cleanly on worker before next chunk.
+        detector.setAlertRingingGeneration(4, burstAudible = false)
+        feed(500, 16)
+        settle(32)
+        assertFalse(feed(8, 1))
+        assertEquals(4, detector.takeAlertStopGeneration())
+    }
 }

@@ -4,6 +4,7 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.os.SystemClock
+import android.util.Log
 import jp.nuits.muse.protocol.RealtimeVoiceCall
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -29,8 +30,10 @@ class AlertSoundPlayer(
     private val elapsedMsProvider: () -> Long = { SystemClock.elapsedRealtime() },
 ) {
     companion object {
+        private const val TAG = "ChibiWakeWord"
         private const val SAMPLE_RATE = RealtimeVoiceCall.SAMPLE_RATE // 24000 Hz
-        private const val SILENCE_GAP_MS = 1_050L
+        private const val SILENCE_GAP_MS = 1_850L
+        private const val BURST_TAIL_MS = 450L
         private const val MAX_RING_DURATION_MS = 10 * 60_000L
         private val RAMP_GAINS = floatArrayOf(0.45f, 0.65f, 0.82f, 1.0f)
         private val ALARM_RAMP_GAINS = floatArrayOf(0.25f, 0.42f, 0.60f, 0.78f, 0.92f, 1.0f)
@@ -47,6 +50,10 @@ class AlertSoundPlayer(
     private val ringGeneration = AtomicInteger(0)
     private val ringing = AtomicBoolean(false)
     private val ringingAlarmMotif = AtomicBoolean(false)
+    @Volatile
+    private var burstActive = false
+    @Volatile
+    private var burstAudibleUntilElapsedMs = Long.MIN_VALUE
     private val trackLock = Any()
     private var activeRingTrack: AudioTrack? = null
     private var activeRingTrackGen: Int = 0
@@ -105,6 +112,12 @@ class AlertSoundPlayer(
 
     fun isRinging(): Boolean = ringing.get()
 
+    /** Active ringing generation (> 0) while ringing, or 0 when idle. */
+    fun currentRingGeneration(): Int = if (ringing.get()) ringGeneration.get() else 0
+
+    /** True while an alert chime burst is playing or its tail (output latency and echo, [BURST_TAIL_MS]) is decaying. */
+    fun isBurstAudible(): Boolean = burstActive || elapsedMsProvider() < burstAudibleUntilElapsedMs
+
     /** True while ringing with the morning-alarm motif (as opposed to the timer motif). */
     fun isRingingAlarmMotif(): Boolean = ringing.get() && ringingAlarmMotif.get()
 
@@ -161,6 +174,10 @@ class AlertSoundPlayer(
         ringGeneration.incrementAndGet()
         ringing.set(false)
         ringingAlarmMotif.set(false)
+        if (burstActive) {
+            burstAudibleUntilElapsedMs = elapsedMsProvider() + BURST_TAIL_MS
+            burstActive = false
+        }
         stopActiveRingTrackImmediate(expectedGen = null)
         ringThread?.interrupt()
         ringThread = null
@@ -289,18 +306,28 @@ class AlertSoundPlayer(
             }
             track?.setVolume(gain)
             track?.write(pcm, 0, pcm.size)
+            val burstStartMs = elapsedMsProvider()
+            burstActive = true
+            if (Log.isLoggable(TAG, Log.VERBOSE)) {
+                Log.v(TAG, "Alert burst start: gen=$gen isAlarm=$isAlarm gain=$gain t=$burstStartMs")
+            }
             track?.play()
 
             val durationMs = (pcm.size / 2L) * 1000L / SAMPLE_RATE + 80L
-            val deadline = elapsedMsProvider() + durationMs
+            val deadline = burstStartMs + durationMs
             while (ringing.get() && ringGeneration.get() == gen) {
                 val rem = deadline - elapsedMsProvider()
                 if (rem <= 0L) break
                 Thread.sleep(rem.coerceAtMost(50L))
             }
+            if (Log.isLoggable(TAG, Log.VERBOSE)) {
+                Log.v(TAG, "Alert burst end: gen=$gen t=${elapsedMsProvider()}")
+            }
         } catch (_: InterruptedException) {
         } catch (_: Exception) {
         } finally {
+            burstAudibleUntilElapsedMs = elapsedMsProvider() + BURST_TAIL_MS
+            burstActive = false
             synchronized(trackLock) {
                 if (activeRingTrack === track && activeRingTrackGen == gen) {
                     activeRingTrack = null

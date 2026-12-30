@@ -4,8 +4,10 @@ import android.os.SystemClock
 import android.util.Log
 import java.io.File
 import java.util.ArrayDeque
+import java.util.Locale
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+import kotlin.math.log10
 
 /** The native recognizer, or a stand-in in tests. Only one thread at a time may use it. */
 interface KanaRecognizer {
@@ -51,12 +53,15 @@ class ChibiWakeWordDetector internal constructor(
     private val gate = WakeVadGate()
     private var handoff: WakeHandoff? = null
     private var followsUntilMs = 0L
+    private var micRingingGeneration = 0
+    private var micDuringAlertBurst = false
 
     // Used by the worker only.
     private val gain = SpeechGain()
     private val matcher = KanaWakeMatcher()
     private val fedAtMs = ArrayDeque<Long>()
     private var followingSinceMs: Long? = null
+    private var workerWasDuringAlertBurst = false
 
     private val lock = ReentrantLock()
     private val work = lock.newCondition()
@@ -68,6 +73,7 @@ class ChibiWakeWordDetector internal constructor(
     private var resetRequested = false
     private var epoch = 0
     private var detection: Detection? = null
+    private var pendingAlertStopGeneration = 0
     private var heardSince: WakeFollowUp? = null
     private var peakScore = 0f
     private var closed = false
@@ -92,10 +98,29 @@ class ChibiWakeWordDetector internal constructor(
         sensitivity = nextSensitivity
     }
 
+    /** Tells the detector which ringing alert generation (0 when idle) and burst state is active for upcoming mic frames. */
+    fun setAlertRingingGeneration(generation: Int, burstAudible: Boolean = false) {
+        micRingingGeneration = generation
+        micDuringAlertBurst = generation > 0 && burstAudible
+    }
+
+    /** Returns and clears a direct alert-stop generation detected on the worker, or 0 if none. */
+    fun takeAlertStopGeneration(): Int = lock.withLock {
+        pendingAlertStopGeneration.also { pendingAlertStopGeneration = 0 }
+    }
+
     override fun feed24k(pcm24k: ShortArray, offset: Int, count: Int): Boolean {
         val now = clockMs()
         if (gate.heldOpen && now >= followsUntilMs) gate.heldOpen = false
-        gate.process(pcm24k, offset, count, now, ::enqueue)
+        gate.process(
+            pcm24k,
+            offset,
+            count,
+            now,
+            ::enqueue,
+            ringingGeneration = micRingingGeneration,
+            duringAlertBurst = micDuringAlertBurst,
+        )
         val found = lock.withLock { detection.also { detection = null } } ?: return false
         handoff = found.handoff
         if (readsFollowUp) {
@@ -117,6 +142,7 @@ class ChibiWakeWordDetector internal constructor(
             queue.clear()
             audioLost = false
             detection = null
+            pendingAlertStopGeneration = 0
             heardSince = null
             epoch += 1
             resetRequested = true
@@ -185,6 +211,10 @@ class ChibiWakeWordDetector internal constructor(
                 if (gap || next.startsSegment) matcher.clearWindow()
                 if (gap) lock.withLock { heardSince = heardSince?.copy(intact = false) }
                 for (ready in gain.apply(next)) {
+                    if (workerWasDuringAlertBurst && !ready.duringAlertBurst) {
+                        matcher.clearWindow()
+                    }
+                    workerWasDuringAlertBurst = ready.duringAlertBurst
                     when (read(ready, frameEpoch)) {
                         null -> {
                             failures += 1
@@ -213,6 +243,7 @@ class ChibiWakeWordDetector internal constructor(
         gain.reset()
         matcher.clearWindow()
         fedAtMs.clear()
+        workerWasDuringAlertBurst = false
         if (followingSinceMs != null) {
             followingSinceMs = null
             lock.withLock { heardSince = null }
@@ -255,14 +286,41 @@ class ChibiWakeWordDetector internal constructor(
             return true
         }
         matcher.scoreThreshold = sensitivity.scoreThreshold
-        val decision = matcher.onChunk(kana, score, wanted.allCandidates, frame.capturedAtMs)
+        val ringGen = frame.ringingGeneration
+        val stopWords = if (ringGen > 0) RINGING_STOP_WORDS else emptyList()
+        val ringingCandidates = if (ringGen > 0) RINGING_ALIASES[wanted.targetKana].orEmpty() else emptyList()
+        val ringingThreshold = if (ringGen > 0) minOf(sensitivity.scoreThreshold, RINGING_SCORE_THRESHOLD) else null
+        val decision = matcher.onChunk(
+            kana = kana,
+            score = score,
+            candidates = wanted.allCandidates,
+            nowMs = frame.capturedAtMs,
+            stopWords = stopWords,
+            ringingStopCandidates = ringingCandidates,
+            ringingScoreThreshold = ringingThreshold,
+        )
         // What people say in the room stays out of the log, unless asked for with
         // `adb shell setprop log.tag.ChibiWakeWord VERBOSE`.
         if (Log.isLoggable(TAG, Log.VERBOSE)) {
-            Log.v(TAG, "kana=[$kana] score=${score ?: "-"} elapsedMs=$elapsedMs -> ${decision.outcome} ${decision.matched}".trimEnd())
+            Log.v(
+                TAG,
+                "kana=[$kana] score=${score ?: "-"} elapsedMs=$elapsedMs t=${frame.capturedAtMs} " +
+                    "rms=${formatDbfs(gain.lastInputRms)} noise=${formatDbfs(gain.lastNoiseRms)} " +
+                    "gain=${String.format(Locale.US, "%.1f", gain.lastGain)}x ringGen=$ringGen " +
+                    "burst=${if (frame.duringAlertBurst) 1 else 0} -> " +
+                    "${decision.outcome} ${decision.matched}".trimEnd(),
+            )
         }
 
-        if (decision.triggered) {
+        if (decision.isStop) {
+            Log.i(TAG, "Alert stop heard: ${decision.matched} score=${score ?: "-"} ringGen=$ringGen elapsedMs=$elapsedMs")
+            forgetAudio()
+            lock.withLock {
+                if (epoch == frameEpoch) {
+                    pendingAlertStopGeneration = ringGen
+                }
+            }
+        } else if (decision.triggered) {
             Log.i(TAG, "Wake word heard: ${decision.outcome} score=${score ?: "-"} elapsedMs=$elapsedMs")
             val back = if (decision.startsInPreviousChunk) STRADDLE_FRAMES else CHUNK_FRAMES
             val found = Detection(
@@ -295,6 +353,23 @@ class ChibiWakeWordDetector internal constructor(
         private const val TAG = "ChibiWakeWord"
         private const val MAX_FAILURES = 5
         private const val CLOSE_WAIT_MS = 1_500L
+
+        /** Direct alert-stop phrases recognized only while an alarm or timer is ringing. */
+        private val RINGING_STOP_WORDS = listOf("ストップ", "スタプ", "ストプ", "トメテ")
+
+        /** Extra phonetic aliases accepted only while an alert is ringing (stops alert without starting a call). */
+        private val RINGING_ALIASES: Map<String, List<String>> = mapOf(
+            "アレクサ" to listOf("アレサン", "アレサ", "アレッサ", "アレクザ", "アレキサ"),
+        )
+
+        /** Relaxed CTC score threshold used only while an alert is ringing to stop it without starting a call. */
+        private const val RINGING_SCORE_THRESHOLD = 0.22f
+
+        private fun formatDbfs(rms: Double): String {
+            if (rms <= 0.0) return "-inf"
+            val db = 20.0 * log10(rms / 32768.0)
+            return String.format(Locale.US, "%.1fdB", db)
+        }
 
         /** A safety net: whoever takes the detection resets the detector sooner. */
         private const val FOLLOW_UP_MAX_MS = 8_000L

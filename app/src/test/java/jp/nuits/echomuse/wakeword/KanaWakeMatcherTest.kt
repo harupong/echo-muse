@@ -257,4 +257,85 @@ class KanaWakeMatcherTest {
         repeat(50) { hear("アイウエオカ") }
         assertEquals(Outcome.EMBEDDED, hear("キナコ", 0.9f).outcome)
     }
+
+    @Test
+    fun stopWordsMatchAtUtteranceStartWithoutCooldown() {
+        val stopWords = listOf("ストップ", "トメテ")
+        val alexa = listOf("アレクサ")
+
+        val direct = matcher.onChunk("ストップ", 0.000016f, alexa, now, stopWords = stopWords)
+        assertEquals(Outcome.STOP_MATCH, direct.outcome)
+        assertEquals("ストップ", direct.matched)
+        assertFalse(direct.triggered)
+        assertTrue(direct.isStop)
+
+        // STOP_MATCH must not trigger wake cooldown: immediate wake call still succeeds.
+        now += 640
+        assertEquals(Outcome.KANA_MATCH, matcher.onChunk("アレクサ", 0.5f, alexa, now).outcome)
+
+        // Chunk-straddling stop word works.
+        now += 3_000
+        assertEquals(Outcome.NONE, matcher.onChunk("スト", 0.0f, alexa, now, stopWords = stopWords).outcome)
+        now += 640
+        val splitStop = matcher.onChunk("ップ", 0.0f, alexa, now, stopWords = stopWords)
+        assertEquals(Outcome.STOP_MATCH, splitStop.outcome)
+        assertTrue(splitStop.startsInPreviousChunk)
+
+        // Embedded stop word ("ノンストップ") is ignored.
+        now += 640
+        assertEquals(Outcome.NONE, matcher.onChunk("ノンストップ", 0.0f, alexa, now, stopWords = stopWords).outcome)
+    }
+
+    @Test
+    fun ringingRelaxedAliasesAndScoreOnlyApplyWhenProvided() {
+        val alexa = listOf("アレクサ")
+        val ringingAliases = listOf("アレサン", "アレサ")
+
+        // Without ringing parameters, "アレサン" (0.341) and "ラックサン" (0.244) do not trigger.
+        assertEquals(Outcome.NONE, matcher.onChunk("アレサン", 0.341f, alexa, now).outcome)
+        now += 640
+        matcher.clearWindow()
+        assertEquals(Outcome.NONE, matcher.onChunk("ラックサン", 0.244f, alexa, now).outcome)
+
+        // With ringing parameters, both trigger STOP_MATCH (stop only, not normal wake).
+        now += 640
+        matcher.clearWindow()
+        val aliasStop = matcher.onChunk(
+            "アレサン",
+            0.341f,
+            alexa,
+            now,
+            ringingStopCandidates = ringingAliases,
+            ringingScoreThreshold = 0.22f,
+        )
+        assertEquals(Outcome.STOP_MATCH, aliasStop.outcome)
+        assertEquals("アレサン", aliasStop.matched)
+
+        now += 640
+        matcher.clearWindow()
+        val scoreStop = matcher.onChunk(
+            "ラックサン",
+            0.244f,
+            alexa,
+            now,
+            ringingStopCandidates = ringingAliases,
+            ringingScoreThreshold = 0.22f,
+        )
+        assertEquals(Outcome.STOP_MATCH, scoreStop.outcome)
+        assertEquals("ring_score", scoreStop.matched)
+
+        // Exact normal wake word still takes precedence as KANA_MATCH.
+        now += 640
+        matcher.clearWindow()
+        val normalWake = matcher.onChunk(
+            "アレクサ",
+            0.6f,
+            alexa,
+            now,
+            stopWords = listOf("ストップ"),
+            ringingStopCandidates = ringingAliases,
+            ringingScoreThreshold = 0.22f,
+        )
+        assertEquals(Outcome.KANA_MATCH, normalWake.outcome)
+    }
 }

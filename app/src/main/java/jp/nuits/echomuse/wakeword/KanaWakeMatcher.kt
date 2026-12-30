@@ -21,6 +21,9 @@ class KanaWakeMatcher(
         EMBEDDED,
         KANA_MATCH,
         SCORE_MATCH,
+
+        /** Direct alert-stop phrase or ringing-relaxed match; stops ringing without starting a call. */
+        STOP_MATCH,
     }
 
     data class Decision(
@@ -35,6 +38,7 @@ class KanaWakeMatcher(
         val unsureKana: Int = 0,
     ) {
         val triggered: Boolean get() = outcome == Outcome.KANA_MATCH || outcome == Outcome.SCORE_MATCH
+        val isStop: Boolean get() = outcome == Outcome.STOP_MATCH
     }
 
     /** The chunk before the next one, after enough of the earlier ones to tell what leads up to it. */
@@ -43,8 +47,29 @@ class KanaWakeMatcher(
     private var cooldownUntilMs = Long.MIN_VALUE
 
     /** [kana] and [score] of one chunk, whose audio was captured at [nowMs]. */
-    fun onChunk(kana: String, score: Float?, candidates: List<String>, nowMs: Long): Decision {
-        val decision = judge(heard + kana, heard.length - previousLength, heard.length, score, candidates)
+    fun onChunk(
+        kana: String,
+        score: Float?,
+        candidates: List<String>,
+        nowMs: Long,
+        stopWords: List<String> = emptyList(),
+        ringingStopCandidates: List<String> = emptyList(),
+        ringingScoreThreshold: Float? = null,
+    ): Decision {
+        val decision = judge(
+            text = heard + kana,
+            from = heard.length - previousLength,
+            split = heard.length,
+            score = score,
+            candidates = candidates,
+            stopWords = stopWords,
+            ringingStopCandidates = ringingStopCandidates,
+            ringingScoreThreshold = ringingScoreThreshold,
+        )
+        if (decision.isStop) {
+            clearWindow()
+            return decision
+        }
         if (!decision.triggered) {
             // A whole chunk without kana is a pause.
             heard = if (kana.isEmpty()) "" else (heard + kana).takeLast(kana.length + CONTEXT_KANA)
@@ -64,7 +89,16 @@ class KanaWakeMatcher(
     }
 
     /** Looks at the words in [text] that begin at [from] or later; the newest chunk begins at [split]. */
-    private fun judge(text: String, from: Int, split: Int, score: Float?, candidates: List<String>): Decision {
+    private fun judge(
+        text: String,
+        from: Int,
+        split: Int,
+        score: Float?,
+        candidates: List<String>,
+        stopWords: List<String>,
+        ringingStopCandidates: List<String>,
+        ringingScoreThreshold: Float?,
+    ): Decision {
         var embedded = false
         for (candidate in candidates) {
             if (candidate.isEmpty()) continue
@@ -100,6 +134,44 @@ class KanaWakeMatcher(
                 )
             }
             embedded = true
+        }
+        for (phrase in stopWords) {
+            if (phrase.isEmpty()) continue
+            var start = text.lastIndexOf(phrase)
+            while (start >= from && start + phrase.length > split) {
+                if (opensUtterance(text, start)) {
+                    return Decision(
+                        outcome = Outcome.STOP_MATCH,
+                        matched = phrase,
+                        startsInPreviousChunk = start < split,
+                    )
+                }
+                start = text.lastIndexOf(phrase, start - 1)
+            }
+        }
+        for (candidate in ringingStopCandidates) {
+            if (candidate.isEmpty()) continue
+            var start = text.lastIndexOf(candidate)
+            while (start >= from && start + candidate.length > split) {
+                if (opensUtterance(text, start)) {
+                    return Decision(
+                        outcome = Outcome.STOP_MATCH,
+                        matched = candidate,
+                        startsInPreviousChunk = start < split,
+                    )
+                }
+                start = text.lastIndexOf(candidate, start - 1)
+            }
+        }
+        if (ringingScoreThreshold != null && score != null && score >= ringingScoreThreshold && !embedded) {
+            val word = candidates.firstOrNull().orEmpty()
+            if (word.isNotEmpty() && closestIfOpening(text, from, split, word) != null) {
+                return Decision(
+                    outcome = Outcome.STOP_MATCH,
+                    matched = "ring_score",
+                    startsInPreviousChunk = true,
+                )
+            }
         }
         return Decision(if (embedded) Outcome.EMBEDDED else Outcome.NONE)
     }
