@@ -1,0 +1,21 @@
+#!/bin/bash
+# Read-only stand-in for fastboot. Put this directory first in PATH.
+#
+# firebreak goes back to "fastboot flash brick" without asking whenever it sees a
+# locked fastboot, which rewrites the preloader. This lets it ask, never write.
+# Allowed, with exactly these arguments: --help | --version | devices [-l] | getvar NAME
+REAL="${FASTBOOT_GUARD_REAL:-/opt/homebrew/bin/fastboot}"
+LOG="${FASTBOOT_GUARD_LOG:-/dev/null}"
+
+case "$#:$1" in
+    1:--help | 1:--version | 1:devices) exec "$REAL" "$1" ;;
+    2:devices) [ "$2" = "-l" ] && exec "$REAL" devices -l ;;
+    2:getvar)
+        case "$2" in
+            '' | *[!A-Za-z0-9_:-]* | -*) ;;
+            *) exec "$REAL" getvar "$2" ;;
+        esac ;;
+esac
+printf 'DENIED fastboot %s\n' "$*" >>"$LOG"
+echo "fastboot-guard: refused: fastboot $*" >&2
+exit 97

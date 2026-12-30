@@ -7,8 +7,8 @@
 #
 # Usage: ./01_twrp_backup.sh [--yes] [--skip-userdata] [--no-device-hash]
 #   --yes             do not ask for confirmation
-#   --skip-userdata   skip userdata (largest partition; Fire OS data is encrypted anyway)
-#   --no-device-hash  skip on-device sha256sum cross-check (faster)
+#   --skip-userdata   skip userdata (partial backup: ends with an error, not "Backup complete")
+#   --no-device-hash  skip on-device sha256sum cross-check (partial backup, as above)
 set -euo pipefail
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"
 
@@ -28,6 +28,8 @@ done
 # but they are probed anyway in case the layout differs.
 # amonet 2's TWRP points lk/tee1/tee2 at /dev/null; the real ones are lk_real/tee1_real/tee2_real.
 PARTS=(lk lk2 lk_real boot recovery tee1 tee2 tee1_real tee2_real kb dkb persist vbmeta vbmeta_system MISC misc metadata vendor system userdata)
+# A backup without these, each matching the device, cannot bring the system back.
+REQUIRED=(boot system userdata)
 HWBOOT=(mmcblk0boot0 mmcblk0boot1)   # eMMC boot areas (preloader), read-only dump
 
 # ---- 1. device checks -------------------------------------------------------
@@ -81,6 +83,11 @@ while read -r tag n d s; do
     names+=("$n"); devs+=("$d"); sizes+=("$s"); total=$((total + s))
 done <<<"$probe_out"
 [ "${#names[@]}" -gt 0 ] || die "No partitions found."
+required() { local r; for r in "${REQUIRED[@]}"; do [ "$r" = "$1" ] && return 0; done; return 1; }
+for r in "${REQUIRED[@]}"; do
+    [ "$r" = "userdata" ] && $SKIP_USERDATA && continue
+    printf '%s\n' "${names[@]}" | grep -qx "$r" || die "Required partition '$r' was not found on the device."
+done
 
 human() { awk -v b="$1" 'BEGIN{split("B KB MB GB TB",u); i=1; while(b>=1024&&i<5){b/=1024;i++} printf "%.1f %s", b, u[i]}'; }
 
@@ -154,6 +161,7 @@ for i in "${!names[@]}"; do
     img="$OUT/$n.img"
     if adb shell "grep -q '^$d ' /proc/mounts" 2>/dev/null; then
         warn "$n ($d) is still mounted; image may be inconsistent."
+        if required "$n"; then fail=$((fail + 1)); continue; fi
     fi
     info "[$((i + 1))/${#names[@]}] $n  $(human "$s")  <- $d"
     partial="$img"
@@ -171,9 +179,11 @@ for i in "${!names[@]}"; do
         dsha=$(device_sha "$d")
         if [ -z "$dsha" ]; then
             warn "$n: sha256sum not available on device; host hash only"
+            if required "$n"; then fail=$((fail + 1)); fi
         elif [ "$dsha" != "$local_sha" ]; then
             warn "$n: SHA256 MISMATCH host=$local_sha device=$dsha"; fail=$((fail + 1)); continue
         else
+            echo "$n $s $local_sha" >>"$OUT/VERIFIED.txt"
             ok "$n: size + SHA256 match device"
         fi
     else
@@ -194,9 +204,8 @@ Restore a small partition from TWRP (example: boot):
   adb shell dd if=/tmp/boot.img of=$BYNAME/boot bs=4194304
   adb shell sync
 
-Large partitions (system/userdata) do not fit in TWRP's /tmp. Stream them instead
-(needs adb shell v2; verify afterwards with sha256sum on the device):
-  adb shell "dd of=$BYNAME/system bs=4194304" < system.img
+To put system, userdata and boot back together, use scripts/cronos/06_restore_muse.sh,
+which checks each one before and after writing.
 
 Do NOT write lk/preloader/tee/recovery back unless you know why: amonet 2 lives there.
 mmcblk0boot0/1 (preloader) are kept for reference only.
@@ -207,5 +216,9 @@ ls -lh "$OUT"
 if [ "$fail" -gt 0 ]; then
     die "$fail problem(s) during backup. Do NOT wipe/flash until this is resolved. Output: $OUT"
 fi
+for r in "${REQUIRED[@]}"; do
+    grep -q "^$r " "$OUT/VERIFIED.txt" 2>/dev/null \
+        || die "$r was not verified against the device (--skip-userdata / --no-device-hash?). Not a full backup: $OUT"
+done
 ok "Backup complete: $OUT"
-echo "Next: wipe + flash LineageOS (see README_CHECKLIST.md step 5)."
+echo "Next: README_CHECKLIST.md step 5 (LineageOS) or RESTORE_STOCK.md step 2 (Fire OS)."

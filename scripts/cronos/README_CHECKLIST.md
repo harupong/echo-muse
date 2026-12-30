@@ -61,7 +61,7 @@ adb shell getprop ro.twrp.version    # 3.7.0_9-0 であること。違う場合�
 ## 4. 【必須】TWRP バックアップ（wipe より前）
 
 ```sh
-./01_twrp_backup.sh                  # 空き容量が足りなければ --skip-userdata を付ける
+./01_twrp_backup.sh                  # 空き 9GB 以上。--skip-userdata を付けると不完全扱いで、エラー終了する
 ```
 
 - `<repo>/backups/<日時>/` に `boot` `system` `userdata` `lk` `tee1` `tee2` `recovery` などの raw イメージ、`SHA256SUMS.txt`、`RESTORE.txt` を保存する。
