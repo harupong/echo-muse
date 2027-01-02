@@ -174,7 +174,7 @@ class MicStream internal constructor(
     private val input = ShortArray(RealtimeVoiceCall.FRAME_SAMPLES * 2 / 3)
     private var buffered = 0
 
-    fun start() = record.startRecording()
+    internal fun start() = record.startRecording()
 
     val isRecording: Boolean get() = record.recordingState == AudioRecord.RECORDSTATE_RECORDING
 
@@ -216,13 +216,32 @@ class AndroidMic24kCapture(private val besideAlexa: Boolean = StockAlexa.isPrese
         return MicStream(openRecord(sources, sampleRate), forCall = besideAlexa && forCall, captures16k = besideAlexa)
     }
 
-    /** An open and running microphone, or null when it does not start. */
-    fun openStarted(forCall: Boolean): MicStream? {
-        val stream = try {
+    /**
+     * Replaces the running [old] by one for the other use and returns the one that runs now: one of the old kind when the
+     * other does not start, [old] itself when it does not even open. Throws when neither starts.
+     *
+     * Beside Alexa, Fire OS runs a single recording of all other apps and refuses to start a second one, so [old] has to
+     * stop first. The next one is open by then: with no client left, the HAL would take its input down.
+     */
+    fun switchOver(old: MicStream, forCall: Boolean): MicStream {
+        val next = try {
             open(forCall)
         } catch (_: Exception) {
-            return null
+            return old
         }
+        old.close()
+        if (startOrClose(next)) return next
+        return openStarted(!forCall)
+    }
+
+    /** A running microphone. Throws when it does not start, which [AudioRecord] itself keeps quiet about. */
+    fun openStarted(forCall: Boolean): MicStream {
+        val stream = open(forCall)
+        check(startOrClose(stream)) { "マイクの録音を開始できませんでした" }
+        return stream
+    }
+
+    private fun startOrClose(stream: MicStream): Boolean {
         val runs = try {
             stream.start()
             stream.isRecording
@@ -230,7 +249,7 @@ class AndroidMic24kCapture(private val besideAlexa: Boolean = StockAlexa.isPrese
             false
         }
         if (!runs) stream.close()
-        return stream.takeIf { runs }
+        return runs
     }
 
     /** Whether [stream] has to be replaced now that a call is or is not going on. */

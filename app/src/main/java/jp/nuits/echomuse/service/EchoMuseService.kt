@@ -16,7 +16,9 @@ import android.media.AudioRecord
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
@@ -371,7 +373,7 @@ object EchoMuseRuntime {
     private const val PREWARM_MAX_AGE_MS = 25 * 60_000L
     private const val POST_HANGUP_GUARD_MS = 1_000L
     private const val WAKE_CHIME_MUTE_MS = 340L
-    private const val MIC_REOPEN_RETRY_MS = 500L
+    private const val MIC_REOPEN_RETRY_MS = 5_000L
     private const val READY_CHIME_MUTE_MS = 190L
 
     /** Pauses within a request are shorter. */
@@ -3083,9 +3085,8 @@ A bedside and desk smart display running Echo Muse on $DEVICE_GUIDE_OS with a 96
                     detector = wake
                     val followUpGate = WakeFollowUpGate()
                     val capture = AndroidMic24kCapture()
-                    var record = capture.open(forCall = isCallActive)
+                    var record = capture.openStarted(forCall = isCallActive)
                     mic = record
-                    record.start()
 
                     val frameShorts = ShortArray(RealtimeVoiceCall.FRAME_SAMPLES) // 960 samples @ 24 kHz = 40 ms
                     var zeroFrames = 0
@@ -3094,14 +3095,10 @@ A bedside and desk smart display running Echo Muse on $DEVICE_GUIDE_OS with a 96
 
                     while (isActive && _state.value.hasMicPermission) {
                         if (capture.mustReopen(record, isCallActive) && SystemClock.elapsedRealtime() >= reopenAtMs) {
-                            // The next one starts first: with no client left, the HAL would take its input down. If it
-                            // does not, the old one still hears, only with more echo or with gaps for Alexa.
-                            val next = capture.openStarted(forCall = isCallActive)
-                            if (next != null) {
-                                mic = next
-                                record.close()
-                                record = next
-                            } else {
+                            record = capture.switchOver(record, forCall = isCallActive)
+                            mic = record
+                            if (capture.mustReopen(record, isCallActive)) {
+                                // It still hears, only with more echo or with gaps for Alexa.
                                 Log.w(TAG, "Could not switch the microphone, trying again")
                                 reopenAtMs = SystemClock.elapsedRealtime() + MIC_REOPEN_RETRY_MS
                             }
@@ -3377,6 +3374,7 @@ class EchoMuseService : Service() {
 class AdminCommandReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_SET_TOKEN = "jp.nuits.echomuse.ACTION_SET_TOKEN"
+        private const val PAIRING_START_WAIT_MS = 2_000L
         const val ACTION_START_PAIRING = "jp.nuits.echomuse.ACTION_START_PAIRING"
         const val ACTION_STOP_PAIRING = "jp.nuits.echomuse.ACTION_STOP_PAIRING"
         const val ACTION_START_CALL = "jp.nuits.echomuse.ACTION_START_CALL"
@@ -3409,9 +3407,18 @@ class AdminCommandReceiver : BroadcastReceiver() {
             ACTION_START_PAIRING -> {
                 EchoMuseRuntime.openSetupStep(2)
                 EchoMuseRuntime.startBlePairing()
-                val st = EchoMuseRuntime.state.value
-                resultCode = if (st.pairingWindowOpen) 0 else 1
-                resultData = if (st.pairingWindowOpen) "OK: BLE advertising as ${st.bleName}" else "ERROR: ${st.pairingStatusText}"
+                // The Bluetooth stack tells only afterwards, and on this thread, whether the advertising has begun. If it
+                // has not, the window is closed again.
+                val pending = goAsync()
+                Handler(Looper.getMainLooper()).postDelayed({
+                    val st = EchoMuseRuntime.state.value
+                    pending.setResult(
+                        if (st.pairingWindowOpen) 0 else 1,
+                        if (st.pairingWindowOpen) "OK: BLE advertising as ${st.bleName}" else "ERROR: ${st.pairingStatusText}",
+                        null,
+                    )
+                    pending.finish()
+                }, PAIRING_START_WAIT_MS)
             }
             ACTION_STOP_PAIRING -> {
                 EchoMuseRuntime.stopBlePairing()

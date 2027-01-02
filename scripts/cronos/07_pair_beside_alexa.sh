@@ -46,12 +46,14 @@ if [[ ! "$TOKEN" =~ ^mgst_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$ ]]; then
   exit 1
 fi
 
+# A broadcast that reached nobody ends with result=0 as well, but without the app's OK.
 say_if_failed() {
-  grep -q 'result=0' <<<"$1" || { echo "失敗しました: $(grep -o 'data=.*' <<<"$1")" >&2; exit 1; }
+  grep -q 'result=0, data="OK' <<<"$1" || { echo "失敗しました: $(tail -1 <<<"$1")" >&2; exit 1; }
 }
+# First, as Android hands no broadcast to an app that was never opened or was stopped.
+show "am start -n $APP/.ui.MainActivity" </dev/null >/dev/null 2>&1
 say_if_failed "$(show "am broadcast -a $APP.ACTION_SET_WAKEWORD $TO --es engine chibi --ez follow false --es kana '$WORD'" </dev/null)"
 say_if_failed "$(show "read -r t; am broadcast -a $APP.ACTION_SET_TOKEN $TO --es token \"\$t\"" <<<"$TOKEN")"
-show "am start -n $APP/.ui.MainActivity" </dev/null >/dev/null
 out="$(show "am broadcast -a $APP.ACTION_START_PAIRING $TO" </dev/null)"
 say_if_failed "$out"
 echo "準備ができました。10 分以内に、スマートフォンの Muse アプリで「$(grep -oE 'MuseGadget[A-Za-z0-9_-]*' <<<"$out" | head -1)」を追加してください。"
