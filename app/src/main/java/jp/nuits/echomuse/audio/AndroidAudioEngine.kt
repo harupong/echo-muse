@@ -6,7 +6,9 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.os.Build
 import jp.nuits.muse.protocol.RealtimeVoiceCall
+import java.io.Closeable
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
@@ -125,7 +127,10 @@ object EarconPlayer {
                 track = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                            .setUsage(
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) AudioAttributes.USAGE_ASSISTANT
+                                else AudioAttributes.USAGE_MEDIA
+                            )
                             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                             .build()
                     )
@@ -158,24 +163,91 @@ object EarconPlayer {
     }
 }
 
-class AndroidMic24kCapture {
-    private val minBuf = AudioRecord.getMinBufferSize(
-        RealtimeVoiceCall.SAMPLE_RATE,
-        AudioFormat.CHANNEL_IN_MONO,
-        AudioFormat.ENCODING_PCM_16BIT,
-    ).coerceAtLeast(RealtimeVoiceCall.FRAME_BYTES * 8)
+/** The open microphone, read as 24 kHz mono PCM16. */
+class MicStream internal constructor(
+    private val record: AudioRecord,
+    /** Opened for a call rather than for the wake word. Only on stock Fire OS do the two differ. */
+    val forCall: Boolean,
+    private val captures16k: Boolean,
+) : Closeable {
+    private val upsampler = Upsampler16To24()
+    private val input = ShortArray(RealtimeVoiceCall.FRAME_SAMPLES * 2 / 3)
+    private var buffered = 0
+
+    fun start() = record.startRecording()
+
+    val isRecording: Boolean get() = record.recordingState == AudioRecord.RECORDSTATE_RECORDING
+
+    /** Reads into [out] from [offset]: the samples read, 0 when there are none yet, or an `AudioRecord` error. */
+    fun read(out: ShortArray, offset: Int, count: Int): Int {
+        if (!captures16k) return record.read(out, offset, count)
+        val wanted = minOf(input.size, count * 2 / 3)
+        val n = record.read(input, buffered, wanted - buffered)
+        if (n < 0) return n
+        buffered += n
+        if (buffered < wanted) return 0
+        buffered = 0
+        return upsampler.process(input, wanted, out, offset)
+    }
+
+    override fun close() {
+        try {
+            record.stop()
+        } catch (_: Exception) {
+        }
+        record.release()
+    }
+}
+
+class AndroidMic24kCapture(private val besideAlexa: Boolean = StockAlexa.isPresent) {
+
+    /**
+     * Beside Alexa only 16 kHz mono will do: Fire OS's audio HAL delivers that whatever else it is asked for. With
+     * VOICE_RECOGNITION, which Alexa records with itself, its echo canceller runs once per client and Alexa loses every
+     * other frame; MIC and VOICE_COMMUNICATION leave it alone. The latter takes much more of the speaker's sound out.
+     */
+    fun open(forCall: Boolean): MicStream {
+        val sources = when {
+            !besideAlexa -> intArrayOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)
+            forCall -> intArrayOf(MediaRecorder.AudioSource.VOICE_COMMUNICATION, MediaRecorder.AudioSource.MIC)
+            else -> intArrayOf(MediaRecorder.AudioSource.MIC)
+        }
+        val sampleRate = if (besideAlexa) 16_000 else RealtimeVoiceCall.SAMPLE_RATE
+        return MicStream(openRecord(sources, sampleRate), forCall = besideAlexa && forCall, captures16k = besideAlexa)
+    }
+
+    /** An open and running microphone, or null when it does not start. */
+    fun openStarted(forCall: Boolean): MicStream? {
+        val stream = try {
+            open(forCall)
+        } catch (_: Exception) {
+            return null
+        }
+        val runs = try {
+            stream.start()
+            stream.isRecording
+        } catch (_: IllegalStateException) {
+            false
+        }
+        if (!runs) stream.close()
+        return stream.takeIf { runs }
+    }
+
+    /** Whether [stream] has to be replaced now that a call is or is not going on. */
+    fun mustReopen(stream: MicStream, callActive: Boolean): Boolean = besideAlexa && stream.forCall != callActive
 
     @SuppressLint("MissingPermission")
-    fun openRecord(): AudioRecord {
-        val sources = intArrayOf(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.MIC,
-        )
+    private fun openRecord(sources: IntArray, sampleRate: Int): AudioRecord {
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        ).coerceAtLeast(RealtimeVoiceCall.FRAME_BYTES * 8)
         for (src in sources) {
             try {
                 val rec = AudioRecord(
                     src,
-                    RealtimeVoiceCall.SAMPLE_RATE,
+                    sampleRate,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
                     minBuf * 2,

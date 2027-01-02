@@ -21,6 +21,10 @@ Muse Gadget プロトコル（BLE Community Pairing v5、`Noise_XX_25519_AESGCM_
 | `scripts/set-sdk-token.ps1` | PC から ADB 経由で SDK トークン（`mgst_...`）の登録と BLE ペアリング受付開始を行う補助スクリプト |
 | `scripts/gpio-privacy-button.kl` | 本体上部マイクミュートボタン（`gpio-privacy-button` / `key 116`）が `Generic.kl` で `POWER`（画面消灯・ロック）に割り当てられるのを防ぎ、`WAKEUP` に分離するためのキーレイアウト定義（`/system/usr/keylayout/gpio-privacy-button.kl`） |
 
+## 純正の Alexa と一緒に使う
+
+純正の Fire OS 6 のままでも動きます。Alexa はこれまでどおり使え、「ぷりんちゃん」などの名前で呼んだときだけ Muse の画面が出て、会話が終わると Alexa のホームへ戻ります。入れ方、元に戻し方、確かめた結果は [純正 Alexa との共存](docs/stock-alexa-coexistence.md) にあります。
+
 ## ビルドとテスト
 
 `app/build.gradle.kts` で JitPack 上の `com.github.harupong.muse-gadget-android:media-rtc` および `wakeword`（`arm64-v8a` / `armeabi-v7a` 両 ABI 同梱）を参照しているため、Android NDK によるローカルネイティブビルドなしで単体テストと APK ビルドを実行できます。日本語ウェイクワードの `libchibi_wakeword.so` と音声合成の `libchibi_tts.so` はビルド済みのものを Git に含めています。cronos 向けの `armeabi-v7a` しかないため、APK には `armeabi-v7a` のライブラリだけを入れます。
@@ -77,6 +81,8 @@ Muse の名前がかなの場合、その名前がそのままウェイクワー
 | 低 | 0.60 |
 | 標準（初期値） | 0.45 |
 | 高 | 0.35 |
+
+「ぷりんちゃん」だけは読み違えが多いので、複数の表記で採点し、必要なスコアを標準で 0.07 に下げています（[測定結果](docs/stock-alexa-coexistence.md#ぷりんちゃんの聞き分け)）。
 
 離れた場所からの小さな声も聞き取れるように、部屋の静かさに合わせて話し声とみなす音量を決め（おおむね -64〜-46 dBFS）、認識モデルに渡す音声だけを最大 26 dB 大きくします。Muse に送る音声は録音したままです。
 

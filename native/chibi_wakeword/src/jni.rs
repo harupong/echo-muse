@@ -129,7 +129,8 @@ pub unsafe extern "system" fn Java_jp_nuits_echomuse_wakeword_ChibiWakeWordNativ
 /// Returns `""` when no chunk was completed; else `"<kana>\t<score>"`, where the kana (katakana, `_` between words) are those
 /// that began in this chunk, so a word may come in two calls, and the score, 0 to 1 with 6 decimals, is how well
 /// `target_kana` fits where it ends in this chunk (`ctc::spot`); it may have begun in the chunk before. The score is empty
-/// when the target is, or when it has a character that is not among the model's katakana. Returns null on error: a bad
+/// when the target is, or when it has a character that is not among the model's katakana. `target_kana` may hold several
+/// spellings with commas between them: the best score of them counts. Returns null on error: a bad
 /// argument, or a failed inference, after which every call gives null until nativeReset.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_jp_nuits_echomuse_wakeword_ChibiWakeWordNative_nativeFeed24k(

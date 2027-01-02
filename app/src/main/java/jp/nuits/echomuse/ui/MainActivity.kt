@@ -78,6 +78,7 @@ import jp.nuits.echomuse.service.EchoMuseService
 import jp.nuits.echomuse.service.EchoMuseUiState
 import jp.nuits.echomuse.service.ErrorSeverity
 import jp.nuits.echomuse.service.MediaAccessService
+import jp.nuits.echomuse.service.ReturnToAlexa
 import jp.nuits.echomuse.service.ScreenStage
 import jp.nuits.echomuse.service.allowsStandbyMotion
 import jp.nuits.echomuse.wakeword.LocalTimerCommand
@@ -391,6 +392,7 @@ class MainActivity : Activity() {
     private var playingClip: File? = null
     private var playingAssets: AvatarAssets? = null
     private var resumed = false
+    private val returnToAlexa = ReturnToAlexa()
     private var callLiveSurface: Surface? = null
     private var lastLiveVideoW: Int = 0
     private var lastLiveVideoH: Int = 0
@@ -475,6 +477,12 @@ class MainActivity : Activity() {
                         alertOverlay.visibility != View.VISIBLE,
                     st.nightDimEnabled,
                 )
+                if (resumed) {
+                    val due = returnToAlexa.isDue(st, SystemClock.elapsedRealtime())
+                    // A dialog takes the focus, and the touches that onUserInteraction would tell of.
+                    if (!hasWindowFocus()) returnToAlexa.onAttention(EchoMuseRuntime.state.value, SystemClock.elapsedRealtime())
+                    else if (due) moveTaskToBack(true)
+                }
                 delay(1000L)
             }
         }
@@ -487,15 +495,25 @@ class MainActivity : Activity() {
     }
 
     private fun ensureScreenUnlockedAndAwake() {
-        setShowWhenLocked(true)
-        setTurnScreenOn(true)
-        getSystemService(KeyguardManager::class.java)?.requestDismissKeyguard(this, null)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+            getSystemService(KeyguardManager::class.java)?.requestDismissKeyguard(this, null)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+                    WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
+            )
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
     override fun onResume() {
         super.onResume()
         resumed = true
+        returnToAlexa.onAttention(EchoMuseRuntime.state.value, SystemClock.elapsedRealtime())
         renderState(EchoMuseRuntime.state.value)
         applyImmersiveFullscreen()
         EchoMuseRuntime.refreshPermissions()
@@ -512,9 +530,16 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        returnToAlexa.onAttention(EchoMuseRuntime.state.value, SystemClock.elapsedRealtime())
+    }
+
     private fun openCommandSettings(command: CommandPermissions.Pending): Boolean {
         val intent = if (command.brightness) {
             Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName"))
+        } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
         } else {
             Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS).putExtra(
                 Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,
@@ -646,6 +671,7 @@ class MainActivity : Activity() {
             }
             ScreenStage.STANDBY -> {
                 // Resident smart-display screen: ignore stray Back gestures so the UI stays visible.
+                if (st.besideAlexa) moveTaskToBack(true)
                 return
             }
         }
@@ -677,6 +703,14 @@ class MainActivity : Activity() {
     }
 
     private fun applyImmersiveFullscreen() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            return
+        }
         window.insetsController?.let { ctrl ->
             ctrl.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
             ctrl.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -859,7 +893,9 @@ class MainActivity : Activity() {
                 gravity = Gravity.START or Gravity.CENTER_VERTICAL
                 maxLines = 1
                 // Leaves room for the alarm badge on the right; shrinks only if a long date would clip.
-                setAutoSizeTextTypeUniformWithConfiguration(20, 26, 1, TypedValue.COMPLEX_UNIT_PX)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    setAutoSizeTextTypeUniformWithConfiguration(20, 26, 1, TypedValue.COMPLEX_UNIT_PX)
+                }
             }
             place(dateTextView, 9, 157, 250, 42)
             val alarmBadgeHolder = FrameLayout(context)

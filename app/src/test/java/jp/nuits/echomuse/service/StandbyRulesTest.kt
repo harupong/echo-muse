@@ -99,4 +99,73 @@ class StandbyRulesTest {
         assertFalse(standby.showsSuspendedNotice)
         assertFalse(suspended.copy(callPhase = CallPhase.LISTENING).showsSuspendedNotice)
     }
+
+    @Test
+    fun besideAlexaTheWakeWordBringsUpTheSetup() {
+        val unpaired = standby.copy(isPaired = false, hasSdkToken = false, besideAlexa = true)
+        assertTrue(unpaired.showsSetupOnWakeWord)
+        assertTrue(unpaired.listens())
+        assertFalse("Hears nothing when muted", unpaired.listens(muted = true))
+        assertFalse("Already on the screen", unpaired.copy(pairingWindowOpen = true).showsSetupOnWakeWord)
+        assertFalse("The setup is the home screen", unpaired.copy(besideAlexa = false).showsSetupOnWakeWord)
+        assertFalse(standby.copy(besideAlexa = true).showsSetupOnWakeWord)
+    }
+
+    @Test
+    fun theScreenGoesBackToAlexaAfterACall() {
+        val beside = standby.copy(besideAlexa = true)
+        val timer = ReturnToAlexa().apply { onAttention(standby, 0) }
+        assertFalse(timer.isDue(beside.copy(callPhase = CallPhase.LISTENING), 1_000))
+        assertFalse("A long call", timer.isDue(beside.copy(callPhase = CallPhase.LISTENING), 600_000))
+        assertFalse(timer.isDue(beside, 600_100))
+        assertFalse(timer.isDue(beside, 601_000))
+        assertTrue(timer.isDue(beside, 600_100 + ReturnToAlexa.FINISHED_MS))
+    }
+
+    @Test
+    fun anErrorStaysLongerThanAnOrdinaryEnd() {
+        val beside = standby.copy(besideAlexa = true)
+        val timer = ReturnToAlexa().apply { onAttention(standby, 0) }
+        timer.isDue(beside.copy(callPhase = CallPhase.LISTENING), 1_000)
+        val failed = beside.copy(errorSeverity = ErrorSeverity.AUTH_REQUIRED)
+        assertFalse(timer.isDue(failed, 2_000))
+        assertFalse(timer.isDue(failed, 2_000 + ReturnToAlexa.FINISHED_MS))
+        assertTrue(timer.isDue(failed, 2_000 + ReturnToAlexa.UNREAD_MS))
+    }
+
+    @Test
+    fun anUntouchedScreenGoesBackToAlexaAndATouchKeepsIt() {
+        val beside = standby.copy(besideAlexa = true)
+        val timer = ReturnToAlexa().apply { onAttention(standby, 0) }
+        assertFalse(timer.isDue(beside, 59_000))
+        timer.onAttention(beside, 59_000)
+        assertFalse(timer.isDue(beside, 61_000))
+        assertTrue(timer.isDue(beside, 59_000 + ReturnToAlexa.UNTOUCHED_MS))
+    }
+
+    @Test
+    fun theScreenStaysWhileSomethingRingsOrPairsAndOnOtherDevices() {
+        val beside = standby.copy(besideAlexa = true)
+        val late = 10 * ReturnToAlexa.UNTOUCHED_MS
+        assertFalse(ReturnToAlexa().isDue(beside.copy(alertSnapshot = alert(ringing = true)), late))
+        assertFalse(ReturnToAlexa().isDue(beside.copy(pairingWindowOpen = true), late))
+        assertFalse(ReturnToAlexa().isDue(beside.copy(besideAlexa = false), late))
+    }
+
+    @Test
+    fun aTouchRightAfterACallKeepsTheScreenButTheTouchThatEndsItDoesNot() {
+        val beside = standby.copy(besideAlexa = true)
+        val inCall = beside.copy(callPhase = CallPhase.LISTENING)
+        val after = ReturnToAlexa().apply { onAttention(standby, 0) }
+        after.isDue(inCall, 1_000)
+        after.onAttention(beside, 1_500)
+        assertFalse(after.isDue(beside, 2_000))
+        assertFalse(after.isDue(beside, 2_000 + ReturnToAlexa.UNREAD_MS))
+
+        val ending = ReturnToAlexa().apply { onAttention(standby, 0) }
+        ending.isDue(inCall, 1_000)
+        ending.onAttention(inCall, 1_500)
+        assertFalse(ending.isDue(beside, 2_000))
+        assertTrue(ending.isDue(beside, 2_000 + ReturnToAlexa.FINISHED_MS))
+    }
 }

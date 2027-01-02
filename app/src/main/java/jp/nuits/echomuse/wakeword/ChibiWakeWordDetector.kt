@@ -243,7 +243,7 @@ class ChibiWakeWordDetector internal constructor(
 
         val wanted = target
         val startedAt = System.nanoTime()
-        val result = recognizer.feed24k(frame.pcm, wanted.targetKana) ?: return null
+        val result = recognizer.feed24k(frame.pcm, wanted.scoredKana) ?: return null
         if (result.isEmpty()) return false
         val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
 
@@ -254,12 +254,14 @@ class ChibiWakeWordDetector internal constructor(
             follow(since, kana, frame.capturedAtMs, frameEpoch)
             return true
         }
-        matcher.scoreThreshold = sensitivity.scoreThreshold
+        matcher.scoreThreshold = sensitivity.scoreThreshold * wanted.scoreScale
         val decision = matcher.onChunk(kana, score, wanted.allCandidates, frame.capturedAtMs)
         // What people say in the room stays out of the log, unless asked for with
-        // `adb shell setprop log.tag.ChibiWakeWord VERBOSE`.
+        // `adb shell setprop log.tag.ChibiWakeWord VERBOSE`; DEBUG gives the scores alone.
         if (Log.isLoggable(TAG, Log.VERBOSE)) {
             Log.v(TAG, "kana=[$kana] score=${score ?: "-"} elapsedMs=$elapsedMs -> ${decision.outcome} ${decision.matched}".trimEnd())
+        } else if (Log.isLoggable(TAG, Log.DEBUG)) {
+            Log.d(TAG, "score=${score ?: "-"} elapsedMs=$elapsedMs -> ${decision.outcome}")
         }
 
         if (decision.triggered) {

@@ -25,6 +25,10 @@ data class WakeWordTarget(
     val needsManualReading: Boolean,
     /** The reading comes from the Muse name, not from the manual setting. */
     val fromMuseName: Boolean,
+    /** What the recognizer scores: [targetKana], and with commas between them other spellings that may fit better. */
+    val scoredKana: String = targetKana,
+    /** What the threshold of [KanaSensitivity] is multiplied by, for a word the recognizer is less sure of. */
+    val scoreScale: Float = 1f,
 )
 
 object WakeWordKana {
@@ -33,6 +37,18 @@ object WakeWordKana {
     /** What the recognizer is known to hear instead of a name. */
     val BUILT_IN_ALIASES: Map<String, List<String>> = mapOf(
         "キナコ" to listOf("キラコ"),
+    )
+
+    /** How to score a name that the recognizer seldom reads letter by letter. */
+    private class Scoring(val otherSpellings: List<String>, val scale: Float)
+
+    /**
+     * プリンチャン is mostly misread ("トリーヌ", "フリン", "ブリチャ"), but still scores far above other speech. At the standard
+     * 0.07, 99 % of 135 synthetic calls were heard, nothing in 87 minutes of read Japanese, and 9 % of 420 phrases picked to
+     * sound alike, mainly other names in -リンチャン. The measurements: docs/stock-alexa-coexistence.md.
+     */
+    private val SCORING = mapOf(
+        "プリンチャン" to Scoring(otherSpellings = listOf("プリーチャン", "プリーャン"), scale = 0.156f),
     )
 
     /** Katakana the model has no token for, and the ones it writes for the same sound. */
@@ -86,12 +102,16 @@ object WakeWordKana {
 
     private fun target(display: String, reading: String, settings: WakeWordSettings, fromMuseName: Boolean): WakeWordTarget {
         val aliases = BUILT_IN_ALIASES[reading].orEmpty() + settings.customAliases.mapNotNull { readingOf(it) }
+        val kana = modelSpelling(reading)
+        val scoring = SCORING[kana]
         return WakeWordTarget(
             displayName = display,
-            targetKana = modelSpelling(reading),
+            targetKana = kana,
             allCandidates = (listOf(reading) + aliases).map { modelSpelling(it) }.distinct(),
             needsManualReading = false,
             fromMuseName = fromMuseName,
+            scoredKana = (listOf(kana) + scoring?.otherSpellings.orEmpty()).joinToString(","),
+            scoreScale = scoring?.scale ?: 1f,
         )
     }
 

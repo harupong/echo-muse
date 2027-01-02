@@ -34,7 +34,7 @@ PATCHES = [CRATE / "chibi-runtime-neon.patch", CRATE / "chibi-runtime-live.patch
 
 RUST_VERSION = "1.95.0"
 TARGET = "armv7-linux-androideabi"
-CLANG_TARGET = "armv7a-linux-androideabi28"
+CLANG_TARGET = "armv7a-linux-androideabi25"
 EXE = ".exe" if os.name == "nt" else ""
 
 JNI_PREFIX = "Java_jp_nuits_echomuse_wakeword_ChibiWakeWordNative_"

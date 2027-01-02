@@ -70,6 +70,7 @@ import jp.nuits.echomuse.alert.TimerCancelResult
 import jp.nuits.echomuse.alert.TimerStartResult
 import jp.nuits.echomuse.audio.AlertSoundPlayer
 import jp.nuits.echomuse.audio.AndroidMic24kCapture
+import jp.nuits.echomuse.audio.CallAudioFocus
 import jp.nuits.echomuse.audio.AudioCoordinator
 import jp.nuits.echomuse.audio.EarconPlayer
 import jp.nuits.echomuse.tts.ChibiSpeechSynthesizer
@@ -79,6 +80,8 @@ import jp.nuits.echomuse.tts.LocalTtsStatus
 import jp.nuits.echomuse.tts.TtsModelState
 import jp.nuits.echomuse.tts.TtsModelStore
 import jp.nuits.echomuse.tts.TtsVoiceSink
+import jp.nuits.echomuse.audio.MicStream
+import jp.nuits.echomuse.audio.StockAlexa
 import jp.nuits.echomuse.ui.MainActivity
 import jp.nuits.echomuse.wakeword.ChibiModelStore
 import jp.nuits.echomuse.wakeword.ChibiWakeWordDetector
@@ -202,6 +205,8 @@ data class EchoMuseUiState(
     val postHangupGuardUntilElapsedMs: Long = 0L,
     val alertSnapshot: AlertSnapshot = AlertSnapshot(),
     val notice: UiNotice? = null,
+    /** Stock Fire OS: the screen is Alexa's except while Muse is called. */
+    val besideAlexa: Boolean = StockAlexa.isPresent,
 ) {
     internal fun observeVm(owner: String, vmId: String, suspended: Boolean): EchoMuseUiState {
         if (!isPaired || pairedOwnerKey != owner || linkConnected) return this
@@ -309,6 +314,9 @@ object EchoMuseRuntime {
     private val alertSyncLock = Any()
 
     val audioCoordinator = AudioCoordinator()
+
+    /** Silences Alexa for a call, and gives way when Alexa is called during one. */
+    private var callAudioFocus: CallAudioFocus? = null
     private val alertSoundPlayer = AlertSoundPlayer()
     private var alertEngine: AlertEngine? = null
     private var alertCommands: AlertCommandHandler? = null
@@ -363,6 +371,7 @@ object EchoMuseRuntime {
     private const val PREWARM_MAX_AGE_MS = 25 * 60_000L
     private const val POST_HANGUP_GUARD_MS = 1_000L
     private const val WAKE_CHIME_MUTE_MS = 340L
+    private const val MIC_REOPEN_RETRY_MS = 500L
     private const val READY_CHIME_MUTE_MS = 190L
 
     /** Pauses within a request are shorter. */
@@ -428,9 +437,12 @@ object EchoMuseRuntime {
     private fun isCallGenActive(gen: Long): Boolean =
         gen != 0L && activeCallGen == gen
 
-    private const val DEVICE_GUIDE_MD = """# Amazon Echo Show 5 (2nd Gen)
+    private val DEVICE_GUIDE_OS =
+        if (StockAlexa.isPresent) "Amazon's own Fire OS, sharing the device with Alexa," else "LineageOS 18.1"
 
-A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x480 touchscreen, dual-microphone array, speaker, and local wake-word detection (your own Japanese name, or "Hey Muse").
+    private val DEVICE_GUIDE_MD = """# Amazon Echo Show 5 (2nd Gen)
+
+A bedside and desk smart display running Echo Muse on $DEVICE_GUIDE_OS with a 960x480 touchscreen, dual-microphone array, speaker, and local wake-word detection (your own Japanese name, or "Hey Muse").
 
 - Supports hands-free realtime voice conversations and live captions on screen.
 - Supports `echomuse.health` to inspect `sdk_version`, current local time (`now_iso`), timezone, uptime, memory, wake-word status (`wake_word_phrase`, `wake_word_engine`), active timers/alerts, and alarms (`active_alarms_count`, `next_alarm_iso`).
@@ -478,6 +490,9 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         synchronized(this) {
             if (appContext == null) {
                 appContext = ctx
+                if (StockAlexa.isPresent) {
+                    callAudioFocus = ctx.getSystemService(AudioManager::class.java)?.let(::CallAudioFocus)
+                }
                 val dir = File(ctx.filesDir, "musegadget")
                 storeDir = dir
                 store = GadgetStateStore(dir)
@@ -1228,6 +1243,13 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 )
             } else s
         }
+        // With callLock held here and where a call ends, no call can take or give up another one's focus. Only now, so that
+        // Alexa cannot end the call before all of the above has begun it.
+        synchronized(callLock) {
+            if (isCallGenActive(callGen)) {
+                callAudioFocus?.acquire { hangupCall("alexa_took_over", playEndChime = false, onlyGen = callGen) }
+            }
+        }
 
         val launchedJob = scope.launch {
             val pm = appContext?.getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -1641,6 +1663,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         currentVideoCall = null
                         activeCallTrack = null
                         activeCallTts = null
+                        callAudioFocus?.release()
                     }
                 }
                 voiceLinkStop?.complete(Unit)
@@ -1764,7 +1787,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
     }
 
-    fun hangupCall(reason: String = "user_hangup", playEndChime: Boolean = true) {
+    /** Ends the call; with [onlyGen] nothing happens unless that one is still going on. */
+    fun hangupCall(reason: String = "user_hangup", playEndChime: Boolean = true, onlyGen: Long? = null) {
         var jobToCancel: Job? = null
         var voiceToStop: RealtimeVoiceCall? = null
         var videoToStop: RealtimeVideoCall? = null
@@ -1773,8 +1797,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         val guardUntil = SystemClock.elapsedRealtime() + POST_HANGUP_GUARD_MS
 
         synchronized(callLock) {
+            if (onlyGen != null && activeCallGen != onlyGen) return
             if (activeCallGen != 0L || _state.value.callPhase != CallPhase.IDLE) {
                 wasActive = true
+                callAudioFocus?.release()
                 activeCallGen = 0L
                 activeCallOwnerKey = ""
                 jobToCancel = activeCallJob
@@ -3050,20 +3076,36 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     delay(2000L)
                     continue
                 }
-                var record: AudioRecord? = null
+                var mic: MicStream? = null
                 var detector: WakeWordDetector? = null
                 try {
                     var wake = openWakeWordDetector()
                     detector = wake
                     val followUpGate = WakeFollowUpGate()
-                    record = AndroidMic24kCapture().openRecord()
-                    record.startRecording()
+                    val capture = AndroidMic24kCapture()
+                    var record = capture.open(forCall = isCallActive)
+                    mic = record
+                    record.start()
 
                     val frameShorts = ShortArray(RealtimeVoiceCall.FRAME_SAMPLES) // 960 samples @ 24 kHz = 40 ms
                     var zeroFrames = 0
                     var consecutiveReadErrors = 0
+                    var reopenAtMs = 0L
 
                     while (isActive && _state.value.hasMicPermission) {
+                        if (capture.mustReopen(record, isCallActive) && SystemClock.elapsedRealtime() >= reopenAtMs) {
+                            // The next one starts first: with no client left, the HAL would take its input down. If it
+                            // does not, the old one still hears, only with more echo or with gaps for Alexa.
+                            val next = capture.openStarted(forCall = isCallActive)
+                            if (next != null) {
+                                mic = next
+                                record.close()
+                                record = next
+                            } else {
+                                Log.w(TAG, "Could not switch the microphone, trying again")
+                                reopenAtMs = SystemClock.elapsedRealtime() + MIC_REOPEN_RETRY_MS
+                            }
+                        }
                         var readTotal = 0
                         var readErr = 0
                         while (readTotal < frameShorts.size && isActive) {
@@ -3174,6 +3216,9 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                     startVoiceCall()
                                 } else if (stoppedRinging) {
                                     EarconPlayer.playEndChime()
+                                } else if (_state.value.showsSetupOnWakeWord) {
+                                    EarconPlayer.playWakeChime()
+                                    wakeDisplayAndBringToFront()
                                 }
                             }
                         }
@@ -3201,14 +3246,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     _state.update { it.copy(wakeListeningActive = false, wakeFollowUpActive = false) }
                     delay(1500L)
                 } finally {
-                    try {
-                        record?.stop()
-                    } catch (_: Exception) {
-                    }
-                    try {
-                        record?.release()
-                    } catch (_: Exception) {
-                    }
+                    mic?.close()
                     try {
                         detector?.close()
                     } catch (_: Exception) {
@@ -3234,7 +3272,11 @@ class EchoMuseService : Service() {
 
         fun start(context: Context) {
             val intent = Intent(context, EchoMuseService::class.java)
-            context.startForegroundService(intent)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
         }
     }
 
@@ -3296,6 +3338,7 @@ class EchoMuseService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val ch = NotificationChannel(
             CHANNEL_ID,
@@ -3315,7 +3358,13 @@ class EchoMuseService : Service() {
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        return Notification.Builder(this, CHANNEL_ID)
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this).setPriority(Notification.PRIORITY_LOW)
+        }
+        return builder
             .setContentTitle("Echo Muse")
             .setContentText("Muse スマートディスプレイ待受中")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
@@ -3360,8 +3409,9 @@ class AdminCommandReceiver : BroadcastReceiver() {
             ACTION_START_PAIRING -> {
                 EchoMuseRuntime.openSetupStep(2)
                 EchoMuseRuntime.startBlePairing()
-                resultCode = 0
-                resultData = "OK: BLE advertising as ${EchoMuseRuntime.state.value.bleName}"
+                val st = EchoMuseRuntime.state.value
+                resultCode = if (st.pairingWindowOpen) 0 else 1
+                resultData = if (st.pairingWindowOpen) "OK: BLE advertising as ${st.bleName}" else "ERROR: ${st.pairingStatusText}"
             }
             ACTION_STOP_PAIRING -> {
                 EchoMuseRuntime.stopBlePairing()
@@ -3512,6 +3562,7 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action == Intent.ACTION_BOOT_COMPLETED) {
             EchoMuseService.start(context)
+            if (StockAlexa.isPresent) return
             try {
                 context.startActivity(
                     Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

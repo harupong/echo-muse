@@ -112,6 +112,21 @@ fn a_long_stream_matches_the_reference_one() {
     assert!(want.len() > 90 && worst < 1e-2);
 }
 
+/// Of several spellings the one that fits best counts, and one the model cannot write leaves no score.
+#[test]
+#[ignore = "needs the model and the clips"]
+fn the_best_of_several_spellings_counts() {
+    let mut e = engine(false);
+    let pcm = clip("kinako.wav");
+    e.set_target("キナコ");
+    let (_, alone) = hear(&mut e, &pcm);
+    e.reset();
+    assert!(e.set_target("ゾウサン,キナコ"));
+    let (_, both) = hear(&mut e, &pcm);
+    assert!(both >= alone - 1e-6, "{both} {alone}");
+    assert!(!e.set_target("キナコ,Q"));
+}
+
 #[test]
 #[ignore = "needs the model and the clips"]
 fn a_reset_forgets() {

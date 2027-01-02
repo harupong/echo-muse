@@ -6,6 +6,8 @@ import android.content.Context
 import android.media.MediaMetadata
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.os.Build
+import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import jp.nuits.muse.protocol.CommandFailure
 import org.json.JSONObject
@@ -23,8 +25,15 @@ internal object MediaControls {
     )
 
     fun hasAccess(context: Context): Boolean =
-        context.getSystemService(NotificationManager::class.java)
-            ?.isNotificationListenerAccessGranted(ComponentName(context, MediaAccessService::class.java)) == true
+        ComponentName(context, MediaAccessService::class.java).let { listener ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                context.getSystemService(NotificationManager::class.java)
+                    ?.isNotificationListenerAccessGranted(listener) == true
+            } else {
+                Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners")
+                    .orEmpty().split(':').any { ComponentName.unflattenFromString(it) == listener }
+            }
+        }
 
     fun execute(context: Context, name: String): JSONObject {
         val manager = context.getSystemService(MediaSessionManager::class.java)

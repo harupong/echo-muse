@@ -34,7 +34,8 @@ impl State {
 
 pub struct Engine {
     state: State,
-    target: (String, Option<Vec<usize>>),
+    /// The word as set, and the tokens of each of its spellings.
+    target: (String, Option<Vec<Vec<usize>>>),
     // Declared before the file it reads its weights from, and so dropped before it.
     model: Model<'static>,
     _file: Mapping,
@@ -66,11 +67,11 @@ impl Engine {
         self.state = State::new(&self.model);
     }
 
-    /// Sets the word `feed` scores, empty for none. False when it has a character the model has no token for: it then
-    /// gets no score.
+    /// Sets the word `feed` scores, empty for none: one spelling, or several with commas between them, of which the one that
+    /// fits best gives the score. False when one has a character the model has no token for: the word then gets no score.
     pub fn set_target(&mut self, target: &str) -> bool {
         if self.target.0 != target {
-            self.target = (target.to_owned(), tokenize(target, &self.model.tokens));
+            self.target = (target.to_owned(), target.split(',').filter(|t| !t.is_empty()).map(|t| tokenize(t, &self.model.tokens)).collect());
         }
         self.target.1.is_some()
     }
@@ -108,7 +109,7 @@ impl Engine {
             let mut both = std::mem::take(&mut state.before);
             both.extend_from_slice(&lp);
             if let Some(target) = target {
-                let score = spot(&both, v, target, fresh);
+                let score = target.iter().map(|t| spot(&both, v, t, fresh)).fold(0.0, f32::max);
                 heard.score = Some(heard.score.map_or(score, |s| s.max(score)));
             }
             state.before = lp;

@@ -99,6 +99,18 @@ class WakeWordKanaTest {
     }
 
     @Test
+    fun aNameOftenMisreadIsScoredMoreLeniently() {
+        val purin = follow("ぷりんちゃん")
+        assertEquals("プリンチャン", purin.targetKana)
+        assertEquals(listOf("プリンチャン"), purin.allCandidates)
+        assertEquals("プリンチャン,プリーチャン,プリーャン", purin.scoredKana)
+        assertEquals(0.07f, KanaSensitivity.STANDARD.scoreThreshold * purin.scoreScale, 0.001f)
+        val kinako = follow("きなこ")
+        assertEquals("キナコ", kinako.scoredKana)
+        assertEquals(1f, kinako.scoreScale, 0f)
+    }
+
+    @Test
     fun kanaTheModelNeverWritesAreRespelled() {
         assertEquals("カケイ", follow("ヵヶヰ").targetKana)
     }
